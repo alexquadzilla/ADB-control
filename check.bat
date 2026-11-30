@@ -22,7 +22,7 @@ echo ========================================
 echo.
 echo [0] Получение root...
 %ADB% root >nul 2>&1
-timeout /t 3 /nobreak >nul
+call :wait 3
 if "%MODE%"=="wifi" "%ADB_EXE%" connect "%DEV%" >nul 2>&1
 "%ADB_EXE%" -s "%DEV%" shell id > "%TMPF%" 2>nul
 findstr /C:"uid=0" "%TMPF%" >nul 2>&1
@@ -157,6 +157,13 @@ echo.
 goto :end
 
 REM ================= ПОДПРОГРАММЫ =================
+
+:wait
+REM Пауза %1 секунд; ping работает и при перенаправленном stdin,
+REM в отличие от timeout
+set /a "WN=%~1+1"
+ping -n %WN% 127.0.0.1 >nul
+goto :eof
 
 :fmt_one
 set "FP=%~1"

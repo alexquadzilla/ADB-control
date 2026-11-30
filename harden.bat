@@ -24,7 +24,7 @@ echo.
 
 echo [1/6] Получение root...
 %ADB% root >nul 2>&1
-timeout /t 3 /nobreak >nul
+call :wait 3
 if "%MODE%"=="wifi" "%ADB_EXE%" connect "%DEV%" >nul 2>&1
 %ADB% wait-for-device
 %ADB% shell id | find "uid=0" >nul
@@ -111,7 +111,7 @@ if /I not "!OK!"=="Y" goto :cancelled
 echo.
 echo [6/6] Перезапуск adbd...
 %ADB% shell "setprop ctl.restart adbd" >nul 2>&1
-timeout /t 5 /nobreak >nul
+call :wait 5
 
 if "%MODE%"=="usb" goto :verify_usb
 goto :report
@@ -147,6 +147,13 @@ pause
 exit /b 0
 
 REM ================= ПОДПРОГРАММЫ =================
+
+:wait
+REM Пауза %1 секунд; ping работает и при перенаправленном stdin,
+REM в отличие от timeout
+set /a "WN=%~1+1"
+ping -n %WN% 127.0.0.1 >nul
+goto :eof
 
 :parse_arg
 set "A=%~1"
