@@ -1,0 +1,274 @@
+package com.alexquadzilla.ledcontrol.adb
+
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Минимальный ADB-клиент по TCP: handshake CNXN/AUTH, shell-сервис,
+ * последовательные команды через Mutex. Протокол — как в AOSP system/core/adb.
+ */
+class AdbClient(private val key: AdbKey) {
+
+    companion object {
+        private const val CNXN = 0x4e584e43
+        private const val AUTH = 0x48545541
+        private const val STLS = 0x534c5453
+        private const val OPEN = 0x4e45504f
+        private const val OKAY = 0x59414b4f
+        private const val CLSE = 0x45534c43
+        private const val WRTE = 0x45545257
+        private const val A_VERSION = 0x01000000
+        private const val MAX_PAYLOAD = 256 * 1024
+    }
+
+    private class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val data: ByteArray)
+
+    private var socket: Socket? = null
+    private var ins: InputStream? = null
+    private var outs: OutputStream? = null
+    private val mutex = Mutex()
+    private var streamId = 0
+
+    var host: String = ""
+        private set
+    var port: Int = 5555
+        private set
+
+    val isConnected: Boolean
+        get() = socket?.let { it.isConnected && !it.isClosed } == true
+
+    suspend fun connect(host: String, port: Int) = mutex.withLock {
+        closeInternal()
+        val s = Socket()
+        s.connect(InetSocketAddress(host, port), 6000)
+        s.tcpNoDelay = true
+        s.soTimeout = 15000
+        socket = s
+        ins = s.getInputStream()
+        outs = s.getOutputStream()
+
+        writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
+        var pkt = readPacket()
+        if (pkt.cmd == STLS) {
+            closeInternal()
+            error(
+                "Этот порт — Wireless Debugging (TLS), он не поддерживается. " +
+                "Откройте на экране классический порт 5555 (enable_network_adb.bat с USB) " +
+                "и подключитесь к нему."
+            )
+        } else if (pkt.cmd == AUTH && pkt.arg0 == 1) {
+            val sig = key.signToken(pkt.data)
+            writePacket(AUTH, 2, sig.size, sig)
+            pkt = readPacket()
+            if (pkt.cmd == AUTH && pkt.arg0 == 1) {
+                // подпись не принята — отправляем публичный ключ,
+                // на экране появится запрос авторизации (ждать до 120 с)
+                writePacket(AUTH, 3, key.androidPublicKey.size, key.androidPublicKey)
+                s.soTimeout = 120000
+                while (true) {
+                    pkt = readPacket()
+                    if (pkt.cmd == CNXN || pkt.cmd == OKAY) break
+                    if (pkt.cmd == AUTH && pkt.arg0 == 1) {
+                        val sig2 = key.signToken(pkt.data)
+                        writePacket(AUTH, 2, sig2.size, sig2)
+                    }
+                }
+                s.soTimeout = 15000
+            } else if (pkt.cmd != CNXN && pkt.cmd != OKAY) {
+                closeInternal()
+                error("Неожиданный ответ adbd после подписи: 0x${pkt.cmd.toString(16)}")
+            }
+        } else if (pkt.cmd != CNXN && pkt.cmd != OKAY) {
+            closeInternal()
+            error("Неожиданный ответ adbd: 0x${pkt.cmd.toString(16)}")
+        }
+        this.host = host
+        this.port = port
+    }
+
+    /** Выполнить shell-команду, вернуть объединённый stdout/stderr */
+    suspend fun shell(command: String, timeoutMs: Long = 30000): String = mutex.withLock {
+        val s = socket ?: error("Нет подключения")
+        val oldTimeout = s.soTimeout
+        s.soTimeout = (timeoutMs + 5000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        try {
+            val local = ++streamId
+            writePacket(OPEN, local, 0, "shell:$command\u0000".toByteArray())
+            var pkt = readPacketSkipStls()
+            if (pkt.cmd == CLSE) return@withLock ""
+            val buf = ByteArrayOutputStream()
+            val remote: Int
+            when (pkt.cmd) {
+                OKAY -> remote = pkt.arg0
+                WRTE -> {
+                    // некоторые adbd начинают поток данных без предшествующего OKAY
+                    remote = pkt.arg0
+                    buf.write(pkt.data)
+                    writePacket(OKAY, local, remote, ByteArray(0))
+                }
+                else -> error("OPEN отклонён: 0x${pkt.cmd.toString(16)}")
+            }
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                pkt = readPacket()
+                when (pkt.cmd) {
+                    WRTE -> {
+                        buf.write(pkt.data)
+                        writePacket(OKAY, local, remote, ByteArray(0))
+                    }
+                    CLSE -> {
+                        writePacket(CLSE, local, remote, ByteArray(0))
+                        break
+                    }
+                    OKAY -> Unit
+                    else -> Unit
+                }
+            }
+            drain(s)
+            buf.toString(Charsets.UTF_8.name())
+        } finally {
+            try { s.soTimeout = oldTimeout } catch (_: Exception) {}
+        }
+    }
+
+    /** Сброс остаточных пакетов закрытого потока, чтобы не загрязнять следующий */
+    private fun drain(s: Socket) {
+        val old = s.soTimeout
+        s.soTimeout = 150
+        try {
+            repeat(16) {
+                val p = readPacket()
+                if (p.cmd == CLSE) writePacket(CLSE, p.arg1, p.arg0, ByteArray(0))
+            }
+        } catch (_: Exception) {
+            // таймаут = остатков нет
+        }
+        try { s.soTimeout = old } catch (_: Exception) {}
+    }
+
+    /** Команда с маркером кода возврата: Pair(output, exitCode) */
+    suspend fun shellRc(command: String, timeoutMs: Long = 30000): Pair<String, Int> {
+        val out = shell("$command; echo __RC=$?", timeoutMs)
+        val idx = out.lastIndexOf("__RC=")
+        return if (idx >= 0) {
+            val rc = out.substring(idx + 5).trim().toIntOrNull() ?: -1
+            out.substring(0, idx).trimEnd() to rc
+        } else {
+            out to -1
+        }
+    }
+
+    suspend fun ensureRoot(log: (String) -> Unit = {}): Boolean {
+        val id = shell("id")
+        if (id.contains("uid=0")) return true
+        log("adbd не root, запрашиваю повышение...")
+        try {
+            mutex.withLock {
+                val local = ++streamId
+                writePacket(OPEN, local, 0, "root:\u0000".toByteArray())
+                readPacket()
+            }
+        } catch (_: Exception) {
+            // adbd перезапускается и рвёт соединение — это нормально
+        }
+        delay(2500)
+        repeat(12) {
+            delay(2500)
+            try {
+                connect(host, port)
+                if (shell("id").contains("uid=0")) {
+                    log("root получен")
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    /** Загрузка файла через base64 (toybox base64 -d), для файлов до ~100 КБ */
+    suspend fun pushFile(bytes: ByteArray, remotePath: String, mode: String) {
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        val (_, rc) = shellRc("echo '$b64' | base64 -d > '$remotePath'", 60000)
+        if (rc != 0) error("Не удалось записать $remotePath (rc=$rc)")
+        shell("chmod $mode '$remotePath'")
+    }
+
+    suspend fun sha256(remotePath: String): String {
+        val out = shell("sha256sum '$remotePath' 2>/dev/null")
+        return out.trim().split(Regex("\\s+")).firstOrNull()?.lowercase() ?: ""
+    }
+
+    fun disconnect() {
+        closeInternal()
+    }
+
+    private fun closeInternal() {
+        try { socket?.close() } catch (_: Exception) {}
+        socket = null
+        ins = null
+        outs = null
+    }
+
+    private fun writePacket(cmd: Int, arg0: Int, arg1: Int, data: ByteArray) {
+        val o = outs ?: error("Нет соединения")
+        var checksum = 0L
+        for (b in data) checksum += (b.toInt() and 0xFF)
+        val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        header.putInt(cmd)
+        header.putInt(arg0)
+        header.putInt(arg1)
+        header.putInt(data.size)
+        header.putInt((checksum and 0xFFFFFFFFL).toInt())
+        header.putInt(cmd xor -0x1)
+        o.write(header.array())
+        if (data.isNotEmpty()) o.write(data)
+        o.flush()
+    }
+
+    /** Чтение пакета с пропуском повторных STLS (adbd шлёт их на CNXN поверх TLS) */
+    private fun readPacketSkipStls(): Packet {
+        var p = readPacket()
+        var guard = 0
+        while (p.cmd == STLS && guard < 4) {
+            p = readPacket()
+            guard++
+        }
+        return p
+    }
+
+    private fun readPacket(): Packet {
+        val i = ins ?: error("Нет соединения")
+        val header = ByteArray(24)
+        readFully(i, header)
+        val hb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+        val cmd = hb.int
+        val arg0 = hb.int
+        val arg1 = hb.int
+        val len = hb.int
+        hb.int // checksum — не проверяем (adbd шлёт корректно)
+        val magic = hb.int
+        if (magic != cmd xor -0x1) error("Нарушен magic пакета ADB")
+        if (len < 0 || len > 4 * 1024 * 1024) error("Некорректная длина пакета: $len")
+        val data = ByteArray(len)
+        if (len > 0) readFully(i, data)
+        return Packet(cmd, arg0, arg1, data)
+    }
+
+    private fun readFully(i: InputStream, buf: ByteArray) {
+        var off = 0
+        while (off < buf.size) {
+            val n = i.read(buf, off, buf.size - off)
+            if (n < 0) error("Соединение закрыто adbd")
+            off += n
+        }
+    }
+}
