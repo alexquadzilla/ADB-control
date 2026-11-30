@@ -1,230 +1,189 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
+title LED Setup - install
 
 call "%~dp0_adb_target.bat" "%~1"
-if errorlevel 1 (
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto :fail_target
 
-echo Используем adb: %ADB_EXE%
 echo.
 echo ========================================
 echo  Установка скриптов на LED-экран
 echo ========================================
+echo  adb:        %ADB_EXE%
 echo  Устройство: %DEV%
-echo  Режим: %MODE%
+echo  Режим:      %MODE%
 echo ========================================
 echo.
 
-echo [1/6] Подключение...
-if "%MODE%"=="wifi" (
-    call :connect_retry "%DEV%" 3
-    if errorlevel 1 goto :fail
-) else (
-    %ADB% wait-for-device
-    echo   OK: подключено
-)
+echo [1/7] Подключение...
+if "%MODE%"=="wifi" goto :conn_wifi
+%ADB% wait-for-device
+echo   OK: подключено
+goto :conn_done
+:conn_wifi
+call :connect_retry "%DEV%" 5
+if errorlevel 1 goto :fail_conn
+:conn_done
 
-echo [2/6] Получение root...
+echo.
+echo [2/7] Получение root...
 %ADB% root
 timeout /t 3 /nobreak >nul
-
-if "%MODE%"=="wifi" (
-    call :connect_retry "%DEV%" 3
-    if errorlevel 1 goto :fail
-) else (
-    %ADB% wait-for-device
-)
-
+if "%MODE%"=="wifi" goto :root_wifi
+%ADB% wait-for-device
+goto :root_check
+:root_wifi
+call :connect_retry "%DEV%" 5
+if errorlevel 1 goto :fail_root
+:root_check
 %ADB% shell id | find "uid=0" >nul
-if errorlevel 1 (
-    echo ОШИБКА: не удалось получить root
-    goto :fail
-)
+if errorlevel 1 goto :fail_root
 echo   OK: uid=0 root
 
-echo [3/6] Монтирование /vendor в режим записи...
-%ADB% shell "mount -o rw,remount /vendor"
+echo.
+echo [3/7] Монтирование /vendor в режим записи...
+set "MOUNT_TRY=0"
+:mount_loop
+set /a MOUNT_TRY+=1
+%ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
 %ADB% shell "mount | grep ' /vendor '" | find "rw" >nul
-if errorlevel 1 goto :verity_needed
-
+if not errorlevel 1 goto :mount_ok
+echo   Попытка !MOUNT_TRY!/3...
+if !MOUNT_TRY! LSS 3 goto :mount_loop
+goto :mount_failed
+:mount_ok
 echo   OK: /vendor доступен для записи
-goto :upload_scripts
+goto :upload
 
-:verity_needed
-echo   ВНИМАНИЕ: /vendor остался в режиме ro
-echo   Пробуем отключить verity...
+:mount_failed
+echo.
+echo   ВНИМАНИЕ: /vendor остался read-only после 3 попыток.
+echo.
+echo   Команда disable-verity включает overlayfs и требует перезагрузки.
+echo   На части экранов она нарушает включение подсветки после загрузки.
+echo   Поэтому по умолчанию она НЕ выполняется.
+echo.
+echo   Сначала попробуйте установку по USB - часто /vendor
+echo   монтируется сразу и verity отключать не нужно.
+echo.
+set "DV="
+set /p DV=Всё же выполнить disable-verity и перезагрузить? (Y/N): 
+if /I not "!DV!"=="Y" goto :fail_vendor_ro
 "%ADB_EXE%" -s "%DEV%" disable-verity
 timeout /t 3 /nobreak >nul
-
 echo.
-echo ========================================
-echo  ТРЕБУЕТСЯ ПЕРЕЗАГРУЗКА УСТРОЙСТВА
-echo ========================================
-echo.
-echo Сейчас устройство перезагрузится.
-echo.
-
-if "%MODE%"=="wifi" (
-    echo ПОСЛЕ перезагрузки IP-адрес может измениться!
-    echo Вам нужно будет узнать новый IP.
-) else (
-    echo После перезагрузки USB-устройство определится автоматически.
-)
-
-echo.
-echo Нажмите любую клавишу для перезагрузки...
-pause >nul
-
+echo Перезагрузка устройства...
 %ADB% reboot
+echo Ожидание 120 секунд...
+timeout /t 120 /nobreak >nul
+if "%MODE%"=="wifi" goto :verity_new_ip
+"%ADB_EXE%" wait-for-device
+goto :verity_remount
+:verity_new_ip
 echo.
-echo Ожидание перезагрузки 50 секунд...
-timeout /t 50 /nobreak >nul
-
-if "%MODE%"=="wifi" goto :ask_new_ip
-goto :wait_usb
-
-:ask_new_ip
+echo ПОСЛЕ перезагрузки IP-адрес мог измениться.
+echo Узнайте его на экране или в списке клиентов роутера.
 echo.
-echo ========================================
-echo  Введите НОВЫЙ IP-адрес устройства
-echo ========================================
-echo.
-echo Узнайте новый IP:
-echo   - На экране: Настройки - О планшете - Статус - IP-адрес
-echo   - Или посмотрите в списке клиентов вашего роутера
-echo.
-set /p NEW_IP=Новый IP-адрес: 
-if "!NEW_IP!"=="" (
-    echo ОШИБКА: IP не указан
-    pause
-    exit /b 1
-)
-echo !NEW_IP!|find ":" >nul
+set "NEW_IP="
+set /p NEW_IP=Новый адрес IP[:PORT]: 
+if "!NEW_IP!"=="" goto :fail_conn
+echo !NEW_IP!| find ":" >nul
 if errorlevel 1 set "NEW_IP=!NEW_IP!:5555"
 set "DEV=!NEW_IP!"
-set "ADB=%ADB_EXE% -s !DEV!"
-
-echo Подключаемся к новому адресу !DEV!...
-call :connect_retry "!DEV!" 3
-if errorlevel 1 goto :fail
-
-echo.
-echo Ожидание полной загрузки adbd (10 сек)...
-timeout /t 10 /nobreak >nul
-goto :reconnect_after_reboot
-
-:wait_usb
-echo.
-echo Ожидание подключения USB-устройства...
-"%ADB_EXE%" wait-for-device
-echo   OK: устройство подключено
-echo.
-echo Ожидание полной загрузки adbd (10 сек)...
-timeout /t 10 /nobreak >nul
-
-:reconnect_after_reboot
+set ADB="%ADB_EXE%" -s "!DEV!"
+call :connect_retry "!DEV!" 10
+if errorlevel 1 goto :fail_conn
+:verity_remount
+timeout /t 30 /nobreak >nul
 %ADB% root
 timeout /t 3 /nobreak >nul
-
-if "%MODE%"=="wifi" (
-    call :connect_retry "!DEV!" 3
-    if errorlevel 1 goto :fail
-) else (
-    %ADB% wait-for-device
-)
-
-echo.
-echo Повторное монтирование /vendor...
-%ADB% shell "mount -o rw,remount /vendor"
-timeout /t 2 /nobreak >nul
-
+if "%MODE%"=="wifi" call :connect_retry "!DEV!" 5
+%ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
 %ADB% shell "mount | grep ' /vendor '" | find "rw" >nul
-if errorlevel 1 (
-    echo ОШИБКА: не удалось смонтировать /vendor в rw
-    pause
-    exit /b 1
-)
-
-:upload_scripts
+if errorlevel 1 goto :fail_vendor_ro
 echo   OK: /vendor доступен для записи
 
-echo [4/6] Загрузка скриптов...
+:upload
+echo.
+echo [4/7] Загрузка скриптов...
 %ADB% shell "mkdir -p /data/local/tmp/scripts"
-
-%ADB% shell "touch /data/local/tmp/scripts/.first_run_after_install"
-
-"%ADB_EXE%" -s "!DEV!" push "%~dp0network_watchdog.sh" /data/local/tmp/scripts/
-"%ADB_EXE%" -s "!DEV!" push "%~dp0cache_cleaner.sh" /data/local/tmp/scripts/
-"%ADB_EXE%" -s "!DEV!" push "%~dp0led_startup.sh" /vendor/etc/init/
-"%ADB_EXE%" -s "!DEV!" push "%~dp0led_monitor.rc" /vendor/etc/init/
+"%ADB_EXE%" -s "%DEV%" push "%~dp0network_watchdog.sh" /data/local/tmp/scripts/
+if errorlevel 1 goto :fail_push
+"%ADB_EXE%" -s "%DEV%" push "%~dp0cache_cleaner.sh" /data/local/tmp/scripts/
+if errorlevel 1 goto :fail_push
+"%ADB_EXE%" -s "%DEV%" push "%~dp0led_startup.sh" /vendor/etc/init/
+if errorlevel 1 goto :fail_push
+"%ADB_EXE%" -s "%DEV%" push "%~dp0led_monitor.rc" /vendor/etc/init/
+if errorlevel 1 goto :fail_push
 
 echo.
-echo   Конвертация CRLF в LF...
-%ADB% shell "sed -i 's/\r$//' /data/local/tmp/scripts/network_watchdog.sh"
-%ADB% shell "sed -i 's/\r$//' /data/local/tmp/scripts/cache_cleaner.sh"
-%ADB% shell "sed -i 's/\r$//' /vendor/etc/init/led_startup.sh"
-%ADB% shell "sed -i 's/\r$//' /vendor/etc/init/led_monitor.rc"
-echo   OK: конвертация завершена
+echo   Проверка формата и конвертация при необходимости:
+call :fix_lf /data/local/tmp/scripts/network_watchdog.sh
+call :fix_lf /data/local/tmp/scripts/cache_cleaner.sh
+call :fix_lf /vendor/etc/init/led_startup.sh
+call :fix_lf /vendor/etc/init/led_monitor.rc
 
 %ADB% shell "chmod 755 /data/local/tmp/scripts/*.sh /vendor/etc/init/led_startup.sh"
 %ADB% shell "chmod 644 /vendor/etc/init/led_monitor.rc"
-
-echo [5/6] Проверка файлов...
-%ADB% shell "ls -l /vendor/etc/init/led_monitor.rc"
-%ADB% shell "ls -l /vendor/etc/init/led_startup.sh"
+%ADB% shell "touch /data/local/tmp/scripts/.first_run_after_install"
+echo   OK: маркер первого запуска создан
 
 echo.
-echo   Проверка формата файлов:
-%ADB% shell "od -c /vendor/etc/init/led_startup.sh | head -1"
-%ADB% shell "od -c /data/local/tmp/scripts/network_watchdog.sh | head -1"
+echo [5/7] Проверка файлов на устройстве...
+%ADB% shell "ls -l /vendor/etc/init/led_monitor.rc /vendor/etc/init/led_startup.sh"
+%ADB% shell "ls -l /data/local/tmp/scripts/*.sh"
+echo.
+echo   Первые байты (должны быть LF, без \r):
+%ADB% shell "od -c /vendor/etc/init/led_startup.sh | head -2"
+%ADB% shell "od -c /data/local/tmp/scripts/network_watchdog.sh | head -2"
 
 echo.
-echo [6/6] Перезагрузка для регистрации сервиса...
+echo [6/7] Перезагрузка для регистрации сервиса...
+echo   init читает .rc только при загрузке системы.
 %ADB% reboot
 echo   OK: устройство перезагружается
-echo.
-echo ========================================
-echo  Ожидание загрузки устройства
-echo ========================================
-echo.
-echo Ждите 50 секунд...
-echo.
-timeout /t 50 /nobreak
-echo.
-echo Загрузка завершена! Подключаемся...
-echo.
 
-if "%MODE%"=="wifi" (
-    call :connect_retry "!DEV!" 3
-    if errorlevel 1 goto :ask_ip_after_final_reboot
-    goto :final_check
-)
-
+echo.
+echo [7/7] Ожидание загрузки устройства
+echo   150 секунд = 90 сек sleep в led_startup.sh + запас на загрузку
+echo.
+timeout /t 150 /nobreak
+echo.
+if "%MODE%"=="wifi" goto :final_wifi
 "%ADB_EXE%" wait-for-device
-echo   OK: устройство подключено
+echo   OK: USB-устройство подключено
 goto :final_check
 
-:ask_ip_after_final_reboot
+:final_wifi
+call :connect_retry "%DEV%" 3
+if not errorlevel 1 goto :final_check
+set "IPONLY="
+for /f "tokens=1 delims=:" %%a in ("%DEV%") do set "IPONLY=%%a"
+if "%DEV%"=="%IPONLY%:5555" goto :ask_new_ip
+call :connect_retry "%IPONLY%:5555" 3
+if errorlevel 1 goto :ask_new_ip
+set "DEV=%IPONLY%:5555"
+set ADB="%ADB_EXE%" -s "%IPONLY%:5555"
+echo   Адрес изменился, используем !DEV!
+goto :final_check
+
+:ask_new_ip
 echo.
-echo ========================================
-echo  Введите НОВЫЙ IP-адрес устройства
-echo ========================================
+echo Не удалось подключиться к !DEV!
+echo После перезагрузки IP или порт мог измениться.
+echo Узнайте адрес на экране или в списке клиентов роутера.
 echo.
-set /p NEW_IP=Новый IP-адрес: 
-if "!NEW_IP!"=="" (
-    echo ОШИБКА: IP не указан
-    pause
-    exit /b 1
-)
-echo !NEW_IP!|find ":" >nul
+set "NEW_IP="
+set /p NEW_IP=Новый адрес IP[:PORT] или Enter чтобы пропустить проверку: 
+if "!NEW_IP!"=="" goto :skip_verify
+echo !NEW_IP!| find ":" >nul
 if errorlevel 1 set "NEW_IP=!NEW_IP!:5555"
 set "DEV=!NEW_IP!"
-set "ADB=%ADB_EXE% -s !DEV!"
-call :connect_retry "!DEV!" 3
-if errorlevel 1 goto :fail
+set ADB="%ADB_EXE%" -s "!DEV!"
+call :connect_retry "!DEV!" 5
+if errorlevel 1 goto :skip_verify
+goto :final_check
 
 :final_check
 echo.
@@ -232,102 +191,126 @@ echo ========================================
 echo  Готово: !DEV!
 echo ========================================
 echo.
-echo Проверка процессов:
-%ADB% shell "echo -n 'Watchdog: '; pgrep -f network_watchdog.sh || echo 'Не запущен'"
-%ADB% shell "echo -n 'Cleaner: '; pgrep -f cache_cleaner.sh || echo 'Не запущен'"
-echo.
 echo Статус сервиса init:
-%ADB% shell "getprop init.svc.led_monitor"
+%ADB% shell "echo -n '  init.svc.led_monitor: '; getprop init.svc.led_monitor"
 echo.
-echo Логи watchdog:
-%ADB% shell "tail -5 /data/local/tmp/scripts/watchdog.log 2>/dev/null || echo 'Лог отсутствует'"
+echo Проверка PID-файлов:
+call :pid_status watchdog.pid Watchdog
+call :pid_status cache_cleaner.pid Cleaner
 echo.
-
-if "%MODE%"=="wifi" (
-    echo ========================================
-    echo  РЕКОМЕНДАЦИЯ: Настройте статический IP
-    echo ========================================
-    echo.
-    echo Чтобы IP не менялся после перезагрузки,
-    echo настройте статический IP через настройки Wi-Fi.
-    echo.
-)
-
-echo !DEV!>"%TEMP%\led_setup_last_target.txt"
-
-REM === Проверка PID-файлов (через временные файлы) ===
+echo Лог watchdog:
+%ADB% shell "tail -5 /data/local/tmp/scripts/watchdog.log 2>/dev/null || echo '  лог отсутствует'"
 echo.
-echo Проверка PID-файлов...
-
-%ADB% root >nul 2>&1
-timeout /t 3 /nobreak >nul
-if "%MODE%"=="wifi" "%ADB_EXE%" connect "!DEV!" >nul 2>&1
-%ADB% wait-for-device
-
-%ADB_EXE% -s !DEV! shell "if [ -f /data/local/tmp/scripts/watchdog.pid ]; then PID=$(cat /data/local/tmp/scripts/watchdog.pid); if kill -0 $PID 2>/dev/null; then echo ALIVE:$PID; else echo DEAD:$PID; fi; else echo MISSING; fi" > "%TEMP%\led_wd_check.txt" 2>nul
-set /p WD_STATUS=<"%TEMP%\led_wd_check.txt"
-del "%TEMP%\led_wd_check.txt" >nul 2>&1
-
-%ADB_EXE% -s !DEV! shell "if [ -f /data/local/tmp/scripts/cache_cleaner.pid ]; then PID=$(cat /data/local/tmp/scripts/cache_cleaner.pid); if kill -0 $PID 2>/dev/null; then echo ALIVE:$PID; else echo DEAD:$PID; fi; else echo MISSING; fi" > "%TEMP%\led_cl_check.txt" 2>nul
-set /p CL_STATUS=<"%TEMP%\led_cl_check.txt"
-del "%TEMP%\led_cl_check.txt" >nul 2>&1
-
-echo   Watchdog: !WD_STATUS!
-echo   Cleaner:  !CL_STATUS!
-
-if "!WD_STATUS!"=="DEAD" (
-    echo.
-    echo   Watchdog мёртв. Перезапускаем...
-    %ADB% shell "rm -f /data/local/tmp/scripts/watchdog.pid"
-    %ADB% shell "nohup /system/bin/sh /data/local/tmp/scripts/network_watchdog.sh >/dev/null 2>&1 </dev/null &"
-    timeout /t 2 /nobreak >nul
-    echo   OK: перезапущен
-)
-
-if "!CL_STATUS!"=="DEAD" (
-    echo.
-    echo   Cleaner мёртв. Перезапускаем...
-    %ADB% shell "rm -f /data/local/tmp/scripts/cache_cleaner.pid"
-    %ADB% shell "nohup /system/bin/sh /data/local/tmp/scripts/cache_cleaner.sh >/dev/null 2>&1 </dev/null &"
-    timeout /t 2 /nobreak >nul
-    echo   OK: перезапущен
-)
-
+echo Лог cache_cleaner:
+%ADB% shell "tail -3 /data/local/tmp/scripts/cache_cleaner.log 2>/dev/null || echo '  лог отсутствует'"
 echo.
-echo Финальная проверка PID-файлов:
-%ADB% shell "echo -n '  watchdog.pid: '; cat /data/local/tmp/scripts/watchdog.pid 2>/dev/null || echo 'отсутствует'"
-%ADB% shell "echo -n '  cache_cleaner.pid: '; cat /data/local/tmp/scripts/cache_cleaner.pid 2>/dev/null || echo 'отсутствует'"
+echo Сетевой ADB:
+%ADB% shell "echo -n '  persist.adb.tcp.port: '; getprop persist.adb.tcp.port"
+%ADB% shell "echo -n '  service.adb.tcp.port: '; getprop service.adb.tcp.port"
+%ADB% shell "echo -n '  adb_wifi_enabled: '; settings get global adb_wifi_enabled"
+echo.
+>"%TEMP%\led_setup_last_target.txt" echo !DEV!
+if "%MODE%"=="wifi" goto :tip_static
+goto :done
+:tip_static
+echo ========================================
+echo  РЕКОМЕНДАЦИЯ: статический IP
+echo ========================================
+echo Чтобы адрес не менялся после перезагрузки, задайте
+echo статический IP в настройках Wi-Fi на экране или
+echo привяжите MAC к IP на роутере.
+echo.
+goto :done
 
-goto :end
+:skip_verify
+echo.
+echo Проверка пропущена. Устройство установлено, но статус не подтверждён.
+echo Проверьте вручную, когда узнаете адрес:
+echo   check.bat IP:PORT
+echo.
+goto :done
+
+REM ================= ПОДПРОГРАММЫ =================
 
 :connect_retry
 set "TARGET=%~1"
 set "MAX=%~2"
 set "ATTEMPT=0"
-
 :retry_loop
 set /a ATTEMPT+=1
-echo   Попытка подключения %ATTEMPT%/%MAX%...
+echo   Попытка подключения !ATTEMPT!/%MAX%...
 "%ADB_EXE%" connect %TARGET% >nul 2>&1
 timeout /t 2 /nobreak >nul
 "%ADB_EXE%" -s %TARGET% shell id >nul 2>&1
-if not errorlevel 1 (
-    echo   OK: подключено
-    exit /b 0
-)
-if %ATTEMPT% lss %MAX% (
-    timeout /t 3 /nobreak >nul
-    goto :retry_loop
-)
-echo   ОШИБКА: не удалось подключиться после %MAX% попыток
+if not errorlevel 1 goto :retry_ok
+if !ATTEMPT! LSS %MAX% goto :retry_loop
 exit /b 1
+:retry_ok
+echo   OK: подключено
+exit /b 0
 
-:fail
-echo.
-echo ОШИБКА: установка не удалась.
+:fix_lf
+set "RP=%~1"
+"%ADB_EXE%" -s "%DEV%" shell "if grep -q $'\r' '%RP%' 2>/dev/null; then echo CRLF; else echo LF; fi" > "%TEMP%\led_lf.txt" 2>nul
+findstr /C:"CRLF" "%TEMP%\led_lf.txt" >nul 2>&1
+if errorlevel 1 goto :lf_ok
+echo     %RP%: CRLF - конвертирую в LF
+%ADB% shell "sed -i 's/\r$//' '%RP%'"
+goto :lf_done
+:lf_ok
+echo     %RP%: LF - конвертация не требуется
+:lf_done
+del "%TEMP%\led_lf.txt" >nul 2>&1
+goto :eof
+
+:pid_status
+set "PF=%~1"
+set "LBL=%~2"
+set "PS_STATE="
+set "PS_PID="
+"%ADB_EXE%" -s "%DEV%" shell "P=$(cat /data/local/tmp/scripts/%PF% 2>/dev/null); P=${P:-x}; case $P in *[!0-9]*) echo MISSING ;; *) if kill -0 $P 2>/dev/null; then echo ALIVE:$P; else echo DEAD:$P; fi ;; esac" > "%TEMP%\led_pid.txt" 2>nul
+for /f "usebackq tokens=1 delims=:" %%a in ("%TEMP%\led_pid.txt") do set "PS_STATE=%%a"
+for /f "usebackq tokens=2 delims=:" %%a in ("%TEMP%\led_pid.txt") do set "PS_PID=%%a"
+del "%TEMP%\led_pid.txt" >nul 2>&1
+if "!PS_STATE!"=="ALIVE" echo   %LBL%: жив, PID !PS_PID!
+if "!PS_STATE!"=="DEAD" echo   %LBL%: PID-файл есть, процесс мёртв ^(!PS_PID!^)
+if "!PS_STATE!"=="MISSING" echo   %LBL%: PID-файл отсутствует
+if "!PS_STATE!"=="" echo   %LBL%: не удалось прочитать статус
+if "!PS_STATE!"=="ALIVE" goto :eof
+echo     Если статус не ALIVE - перезапустите сервис и проверьте через 120 сек:
+echo       adb shell "setprop ctl.restart led_monitor"
+echo       check.bat %DEV%
+goto :eof
+
+REM ================= ВЫХОДЫ =================
+
+:fail_target
+echo ОШИБКА: не удалось выбрать устройство.
 pause
 exit /b 1
-
-:end
+:fail_conn
+echo ОШИБКА: не удалось подключиться к устройству.
+pause
+exit /b 1
+:fail_root
+echo ОШИБКА: root не получен.
+echo Если подключались по Wireless Debugging - порт мог смениться.
+echo Узнайте новый: adb mdns services
+pause
+exit /b 1
+:fail_push
+echo ОШИБКА: не удалось загрузить файлы.
+echo Проверьте: устройство в adb devices, /vendor в rw,
+echo и что все 4 файла лежат рядом с install.bat
+pause
+exit /b 1
+:fail_vendor_ro
+echo.
+echo ОШИБКА: /vendor недоступен для записи. Установка прервана.
+echo Рекомендуется подключить экран по USB и повторить:
+echo   install.bat usb
+pause
+exit /b 1
+:done
 pause
 exit /b 0

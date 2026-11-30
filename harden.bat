@@ -1,247 +1,193 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
+title LED - завершение обслуживания
 
-call "%~dp0_adb_target.bat" "%~1"
-if errorlevel 1 (
-    pause
-    exit /b 1
-)
+set "FORCE=0"
+set "TARGET="
+set "RISK="
+set "SDIR=/data/local/tmp/scripts"
+
+for %%A in (%*) do call :parse_arg "%%~A"
+
+call "%~dp0_adb_target.bat" "%TARGET%"
+if errorlevel 1 goto :fail
 
 echo.
 echo ========================================
-echo  Защита устройства LED-экрана
+echo  Завершение обслуживания LED-экрана
 echo ========================================
 echo  Устройство: %DEV%
 echo  Режим: %MODE%
 echo ========================================
 echo.
 
-REM === Получение root ===
-echo [1/7] Получение root...
-%ADB% root
+echo [1/6] Получение root...
+%ADB% root >nul 2>&1
 timeout /t 3 /nobreak >nul
-if "%MODE%"=="wifi" (
-    "%ADB_EXE%" connect "%DEV%" >nul 2>&1
-)
+if "%MODE%"=="wifi" "%ADB_EXE%" connect "%DEV%" >nul 2>&1
 %ADB% wait-for-device
 %ADB% shell id | find "uid=0" >nul
-if errorlevel 1 (
-    echo ОШИБКА: root не получен.
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto :fail_root
 echo   OK: root получен
 
-REM === Проверка watchdog через PID-файл ===
 echo.
-echo [2/7] Проверка watchdog...
-%ADB_EXE% -s %DEV% shell "if [ -f /data/local/tmp/scripts/watchdog.pid ]; then PID=$(cat /data/local/tmp/scripts/watchdog.pid); if kill -0 $PID 2>/dev/null; then echo ALIVE:$PID; else echo DEAD:$PID; fi; else echo MISSING; fi" > "%TEMP%\led_wd_check.txt" 2>nul
-set /p WD_STATUS=<"%TEMP%\led_wd_check.txt"
-del "%TEMP%\led_wd_check.txt" >nul 2>&1
+echo [2/6] Проверка фоновых сервисов...
+call :check_pid watchdog.pid Watchdog WD
+call :check_pid cache_cleaner.pid Cleaner CL
+if "!WD_STATE!"=="ALIVE" goto :wd_ok
+echo   ВНИМАНИЕ: watchdog не работает - состояние !WD_STATE!
+set "RISK=1"
+:wd_ok
+if "!CL_STATE!"=="ALIVE" goto :cl_ok
+echo   ВНИМАНИЕ: cleaner не работает - состояние !CL_STATE!
+set "RISK=1"
+:cl_ok
 
-if "!WD_STATUS!"=="MISSING" (
-    echo   ВНИМАНИЕ: watchdog не запущен (PID-файл отсутствует)
-    echo   Защита будет установлена, но watchdog не будет работать.
-    echo   Перезагрузите устройство для запуска watchdog.
-    set "WD_OK=0"
-) else (
-    for /f "tokens=1,2 delims=:" %%a in ("!WD_STATUS!") do (
-        set "WD_STATE=%%a"
-        set "WD_PID=%%b"
-    )
-    if "!WD_STATE!"=="ALIVE" (
-        echo   OK: watchdog жив (PID !WD_PID^)
-        set "WD_OK=1"
-    ) else (
-        echo   ВНИМАНИЕ: watchdog мёртв (PID !WD_PID^)
-        echo   Перезагрузите устройство для перезапуска watchdog.
-        set "WD_OK=0"
-    )
-)
-
-REM === Проверка cleaner через PID-файл ===
 echo.
-echo [3/7] Проверка cleaner...
-%ADB_EXE% -s %DEV% shell "if [ -f /data/local/tmp/scripts/cache_cleaner.pid ]; then PID=$(cat /data/local/tmp/scripts/cache_cleaner.pid); if kill -0 $PID 2>/dev/null; then echo ALIVE:$PID; else echo DEAD:$PID; fi; else echo MISSING; fi" > "%TEMP%\led_cl_check.txt" 2>nul
-set /p CL_STATUS=<"%TEMP%\led_cl_check.txt"
-del "%TEMP%\led_cl_check.txt" >nul 2>&1
+echo [3/6] Проверка автозапуска...
+"%ADB_EXE%" -s "%DEV%" shell "if grep -q GUARD_PAUSE /vendor/etc/init/led_startup.sh 2>/dev/null; then echo GUARD_OK; elif [ -f /vendor/etc/init/led_startup.sh ]; then echo NO_GUARD; else echo MISSING; fi" > "%TEMP%\led_hd_st.txt" 2>nul
+set "ST_STATE="
+for /f "usebackq delims=" %%a in ("%TEMP%\led_hd_st.txt") do set "ST_STATE=%%a"
+del "%TEMP%\led_hd_st.txt" >nul 2>&1
+if "!ST_STATE!"=="GUARD_OK" echo   OK: led_startup.sh со сторожем порта
+if "!ST_STATE!"=="NO_GUARD" echo   ВНИМАНИЕ: led_startup.sh без сторожа - обновите через exchange.bat usb 3
+if "!ST_STATE!"=="MISSING" echo   ВНИМАНИЕ: led_startup.sh отсутствует
+if "!ST_STATE!"=="GUARD_OK" goto :st_ok
+set "RISK=1"
+:st_ok
+%ADB% shell "if [ -f /vendor/etc/init/led_monitor.rc ]; then echo '  led_monitor.rc: установлен'; else echo '  led_monitor.rc: ОТСУТСТВУЕТ'; fi"
 
-if "!CL_STATUS!"=="MISSING" (
-    echo   ВНИМАНИЕ: cleaner не запущен (PID-файл отсутствует)
-    set "CL_OK=0"
-) else (
-    for /f "tokens=1,2 delims=:" %%a in ("!CL_STATUS!") do (
-        set "CL_STATE=%%a"
-        set "CL_PID=%%b"
-    )
-    if "!CL_STATE!"=="ALIVE" (
-        echo   OK: cleaner жив (PID !CL_PID^)
-        set "CL_OK=1"
-    ) else (
-        echo   ВНИМАНИЕ: cleaner мёртв (PID !CL_PID^)
-        set "CL_OK=0"
-    )
-)
-
-REM === Проверка led_startup.sh ===
-echo.
-echo [4/7] Проверка led_startup.sh...
-%ADB_EXE% -s %DEV% shell "if [ -f /vendor/etc/init/led_startup.sh ]; then if grep -q 'persist.adb.tcp.port 0' /vendor/etc/init/led_startup.sh; then echo OK; else echo NO_ADB_DISABLE; fi; else echo MISSING; fi" > "%TEMP%\led_startup_check.txt" 2>nul
-set /p STARTUP_STATUS=<"%TEMP%\led_startup_check.txt"
-del "%TEMP%\led_startup_check.txt" >nul 2>&1
-
-if "!STARTUP_STATUS!"=="MISSING" (
-    echo   ВНИМАНИЕ: led_startup.sh отсутствует!
-    echo   После перезагрузки защита НЕ будет работать.
-    echo   Выполните install.bat для установки.
-    set "STARTUP_OK=0"
-) else if "!STARTUP_STATUS!"=="NO_ADB_DISABLE" (
-    echo   ВНИМАНИЕ: led_startup.sh не содержит отключение ADB!
-    echo   После перезагрузки ADB останется включённым.
-    echo   Обновите led_startup.sh через install.bat.
-    set "STARTUP_OK=0"
-) else (
-    echo   OK: led_startup.sh содержит отключение ADB
-    set "STARTUP_OK=1"
-)
-
-REM === Проверка led_monitor.rc ===
-echo.
-echo [5/7] Проверка led_monitor.rc...
-%ADB_EXE% -s %DEV% shell "if [ -f /vendor/etc/init/led_monitor.rc ]; then echo OK; else echo MISSING; fi" > "%TEMP%\led_rc_check.txt" 2>nul
-set /p RC_STATUS=<"%TEMP%\led_rc_check.txt"
-del "%TEMP%\led_rc_check.txt" >nul 2>&1
-
-if "!RC_STATUS!"=="MISSING" (
-    echo   ВНИМАНИЕ: led_monitor.rc отсутствует!
-    echo   Сервис автозапуска не будет работать.
-    set "RC_OK=0"
-) else (
-    echo   OK: led_monitor.rc установлен
-    set "RC_OK=1"
-)
-
-REM === Итоговая проверка готовности ===
+if not defined RISK goto :risk_ok
 echo.
 echo ========================================
-echo  Итоговая проверка
+echo  ПОВЫШЕННЫЙ РИСК
 echo ========================================
+echo  Не все компоненты в порядке.
+echo  Если закрыть доступ сейчас, а сеть отвалится,
+echo  автоматической перезагрузки может не быть.
 echo.
-if "!WD_OK!"=="1" (echo   [OK] Watchdog запущен) else (echo   [!!] Watchdog НЕ запущен)
-if "!CL_OK!"=="1" (echo   [OK] Cleaner запущен) else (echo   [!!] Cleaner НЕ запущен)
-if "!STARTUP_OK!"=="1" (echo   [OK] led_startup.sh настроен) else (echo   [!!] led_startup.sh НЕ настроен)
-if "!RC_OK!"=="1" (echo   [OK] led_monitor.rc установлен) else (echo   [!!] led_monitor.rc НЕ установлен)
+echo  Рекомендуется сначала восстановить сервис:
+echo    adb shell "setprop ctl.restart led_monitor"
+echo    check.bat %DEV%
 echo.
+if "%FORCE%"=="1" goto :risk_ok
+set "RK="
+set /p RK=Всё равно продолжить? [Y/N]: 
+if /I not "!RK!"=="Y" goto :cancelled
+:risk_ok
 
-if "!WD_OK!"=="0" if "!STARTUP_OK!"=="0" (
-    echo КРИТИЧЕСКАЯ ОШИБКА: ни watchdog, ни led_startup.sh не настроены!
-    echo После отключения ADB устройство останется без защиты.
-    echo.
-    echo Сначала выполните: install.bat
-    pause
-    exit /b 1
-)
-
-if "!WD_OK!"=="0" (
-    echo ВНИМАНИЕ: watchdog не запущен.
-    echo После отключения ADB мониторинг сети работать не будет.
-    echo Рекомендуется перезагрузить устройство для запуска watchdog.
-    echo.
-)
-
-if "!STARTUP_OK!"=="0" (
-    echo ВНИМАНИЕ: led_startup.sh не настроен.
-    echo После перезагрузки ADB останется включённым.
-    echo Рекомендуется выполнить: install.bat
-    echo.
-)
-
-echo Ждите 10 секунд
 echo.
-timeout /t 10 /nobreak
-echo
-echo.
-echo Применяем защиту...
-echo.
+echo [4/6] Снятие флагов обслуживания...
+%ADB% shell "rm -f %SDIR%/.adb_guard_pause %SDIR%/.first_run_after_install %SDIR%/.debug_pause"
+%ADB% shell "setprop persist.led.debug 0"
+echo   OK: сторож возобновлён, watchdog возобновлён
 
-REM === Отключение ADB ===
-echo [6/7] Отключение сетевого ADB...
+echo.
+echo [5/6] Закрытие классического порта 5555...
 %ADB% shell "setprop persist.adb.tcp.port 0"
 %ADB% shell "setprop service.adb.tcp.port 0"
-%ADB% shell "settings put global adb_wifi_enabled 0"
-echo   OK: настройки применены
+%ADB% shell "setprop persist.service.adb.tcp.port 0"
+%ADB% shell "echo -n '  persist.adb.tcp.port: '; getprop persist.adb.tcp.port"
+%ADB% shell "echo -n '  service.adb.tcp.port: '; getprop service.adb.tcp.port"
+%ADB% shell "echo -n '  adb_wifi_enabled: '; settings get global adb_wifi_enabled"
+echo   Wireless Debugging не тронут.
 
-REM === Перезапуск adbd ===
 echo.
-echo [7/7] Перезапуск adbd...
+echo ========================================
+echo  ПОДТВЕРЖДЕНИЕ
+echo ========================================
+echo  Сейчас adbd будет перезапущен.
+if "%MODE%"=="wifi" echo  Сетевая сессия разорвётся - это нормально.
+if "%MODE%"=="usb" echo  USB кратко переподключится.
+echo  Порт 5555 станет недоступен.
 echo.
-echo ВНИМАНИЕ:
-if "%MODE%"=="wifi" (
-    echo   Сейчас подключение по Wi-Fi будет разорвано.
-    echo   Это нормально — защита активирована.
-) else (
-    echo   Сейчас adbd перезапустится.
-    echo   USB-соединение может кратко переподключиться.
-)
+if "%FORCE%"=="1" goto :do_restart
+set "OK="
+set /p OK=Завершить обслуживание и закрыть порт? [Y/N]: 
+if /I not "!OK!"=="Y" goto :cancelled
+
+:do_restart
 echo.
+echo [6/6] Перезапуск adbd...
 %ADB% shell "setprop ctl.restart adbd" >nul 2>&1
-
-REM === Ждём 5 секунд ===
 timeout /t 5 /nobreak >nul
 
-REM === Проверка, что watchdog продолжает работать ===
-if "%MODE%"=="usb" (
-    echo.
-    echo Проверка watchdog после отключения ADB...
-    %ADB_EXE% -s %DEV% shell "if [ -f /data/local/tmp/scripts/watchdog.pid ]; then PID=$(cat /data/local/tmp/scripts/watchdog.pid); if kill -0 $PID 2>/dev/null; then echo ALIVE:$PID; else echo DEAD:$PID; fi; else echo MISSING; fi" > "%TEMP%\led_wd_check.txt" 2>nul
-    set /p WD_STATUS=<"%TEMP%\led_wd_check.txt"
-    del "%TEMP%\led_wd_check.txt" >nul 2>&1
-    
-    if "!WD_STATUS!"=="MISSING" (
-        echo   ВНИМАНИЕ: watchdog.pid отсутствует
-    ) else (
-        for /f "tokens=1,2 delims=:" %%a in ("!WD_STATUS!") do (
-            set "WD_STATE=%%a"
-            set "WD_PID=%%b"
-        )
-        if "!WD_STATE!"=="ALIVE" (
-            echo   OK: watchdog продолжает работать (PID !WD_PID^)
-        ) else (
-            echo   ВНИМАНИЕ: watchdog остановился
-        )
-    )
-)
+if "%MODE%"=="usb" goto :verify_usb
+goto :report
 
+:verify_usb
+%ADB% wait-for-device
+echo.
+echo   Проверка после перезапуска:
+%ADB% shell "echo -n '    service.adb.tcp.port: '; getprop service.adb.tcp.port"
+call :check_pid watchdog.pid Watchdog WD
+if "!WD_STATE!"=="ALIVE" echo   OK: watchdog продолжает работать - PID !WD_PID!
+if not "!WD_STATE!"=="ALIVE" echo   ВНИМАНИЕ: watchdog остановился
+
+:report
 echo.
 echo ========================================
-echo  ЗАЩИТА АКТИВИРОВАНА
+echo  ОБСЛУЖИВАНИЕ ЗАВЕРШЕНО
 echo ========================================
 echo.
-echo Что сделано:
-echo   - persist.adb.tcp.port = 0
-echo   - service.adb.tcp.port = 0
-echo   - adb_wifi_enabled = 0
-echo   - adbd перезапущен
+echo  Что сделано:
+echo    - порт 5555 закрыт
+echo    - .adb_guard_pause снят, сторож работает
+echo    - .first_run_after_install снят
+echo    - persist.led.debug = 0, watchdog работает
+echo    - Wireless Debugging НЕ изменён
 echo.
-if "%MODE%"=="wifi" (
-    echo Соединение по Wi-Fi разорвано.
-    echo Устройство больше недоступно по сети.
-    echo.
-    echo Для будущего обслуживания:
-    echo   1. Подключите USB-кабель
-    echo   2. Запустите: enable_network_adb.bat usb
-) else (
-    echo Сетевой ADB отключён.
-    echo.
-    echo Для будущего обслуживания:
-    echo   enable_network_adb.bat usb
-    echo или:
-    echo   enable_network_adb.bat
-)
+echo  Следующая перезагрузка: led_startup.sh закроет порт сам.
 echo.
-echo После следующей перезагрузки led_startup.sh
-echo автоматически отключит ADB снова.
+echo  Для нового сеанса обслуживания:
+echo    enable_network_adb.bat usb
 echo.
 pause
 exit /b 0
+
+REM ================= ПОДПРОГРАММЫ =================
+
+:parse_arg
+set "A=%~1"
+if /I "%A%"=="--force" set "FORCE=1"
+if /I "%A%"=="--force" goto :eof
+set "TARGET=%A%"
+goto :eof
+
+:check_pid
+set "PF=%~1"
+set "LBL=%~2"
+set "PFX=%~3"
+"%ADB_EXE%" -s "%DEV%" shell "P=$(cat %SDIR%/%PF% 2>/dev/null); P=${P:-0}; if [ $P -eq 0 ] 2>/dev/null; then echo MISSING; elif kill -0 $P 2>/dev/null; then echo ALIVE:$P; else echo DEAD:$P; fi" > "%TEMP%\led_hd_pid.txt" 2>nul
+set "PS_STATE="
+set "PS_PID="
+for /f "usebackq tokens=1 delims=:" %%a in ("%TEMP%\led_hd_pid.txt") do set "PS_STATE=%%a"
+for /f "usebackq tokens=2 delims=:" %%a in ("%TEMP%\led_hd_pid.txt") do set "PS_PID=%%a"
+del "%TEMP%\led_hd_pid.txt" >nul 2>&1
+if not defined PS_STATE set "PS_STATE=UNKNOWN"
+set "%PFX%_STATE=!PS_STATE!"
+set "%PFX%_PID=!PS_PID!"
+if "!PS_STATE!"=="ALIVE" echo   %LBL%: жив - PID !PS_PID!
+if "!PS_STATE!"=="DEAD" echo   %LBL%: процесс мёртв - PID !PS_PID!
+if "!PS_STATE!"=="MISSING" echo   %LBL%: PID-файл отсутствует
+if "!PS_STATE!"=="UNKNOWN" echo   %LBL%: не удалось прочитать статус
+goto :eof
+
+REM ================= ВЫХОДЫ =================
+
+:cancelled
+echo.
+echo Отменено. Настройки не изменены.
+echo.
+pause
+exit /b 0
+:fail_root
+echo ОШИБКА: root не получен.
+echo Если подключались по Wireless Debugging - порт мог смениться.
+echo Узнайте новый: adb mdns services
+pause
+exit /b 1
+:fail
+pause
+exit /b 1
