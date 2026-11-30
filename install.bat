@@ -29,7 +29,7 @@ if errorlevel 1 goto :fail_conn
 echo.
 echo [2/7] Получение root...
 %ADB% root
-timeout /t 3 /nobreak >nul
+call :wait 3
 if "%MODE%"=="wifi" goto :root_wifi
 %ADB% wait-for-device
 goto :root_check
@@ -43,22 +43,42 @@ echo   OK: uid=0 root
 
 echo.
 echo [3/7] Монтирование /vendor в режим записи...
-set "MOUNT_TRY=0"
-:mount_loop
-set /a MOUNT_TRY+=1
 %ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
-%ADB% shell "mount | grep ' /vendor '" | find "rw" >nul
+call :vendor_write_test
 if not errorlevel 1 goto :mount_ok
-echo   Попытка !MOUNT_TRY!/3...
-if !MOUNT_TRY! LSS 3 goto :mount_loop
+echo   Прямой remount не дал записи (вероятно dm-verity).
+echo   Пробую adb remount - overlayfs без отключения verity...
+"%ADB_EXE%" -s "%DEV%" remount > "%TEMP%\led_remount.txt" 2>&1
+type "%TEMP%\led_remount.txt"
+findstr /I /C:"reboot" "%TEMP%\led_remount.txt" >nul 2>&1
+if not errorlevel 1 goto :remount_reboot
+findstr /I /C:"succeeded" "%TEMP%\led_remount.txt" >nul 2>&1
+if errorlevel 1 goto :mount_failed
+call :vendor_write_test
+if not errorlevel 1 goto :mount_ok
+goto :mount_failed
+:remount_reboot
+echo.
+echo   overlayfs настроен, для применения нужна перезагрузка...
+%ADB% reboot
+call :wait 5
+"%ADB_EXE%" wait-for-device
+call :wait_boot 180
+%ADB% root >nul 2>&1
+call :wait 3
+"%ADB_EXE%" wait-for-device
+%ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
+call :vendor_write_test
+if not errorlevel 1 goto :mount_ok
 goto :mount_failed
 :mount_ok
-echo   OK: /vendor доступен для записи
+del "%TEMP%\led_remount.txt" >nul 2>&1
+echo   OK: /vendor доступен для записи (проверено тестовой записью)
 goto :upload
 
 :mount_failed
 echo.
-echo   ВНИМАНИЕ: /vendor остался read-only после 3 попыток.
+echo   ВНИМАНИЕ: /vendor недоступен для записи (remount и overlayfs не помогли).
 echo.
 echo   Команда disable-verity включает overlayfs и требует перезагрузки.
 echo   На части экранов она нарушает включение подсветки после загрузки.
@@ -71,12 +91,12 @@ set "DV="
 set /p DV=Всё же выполнить disable-verity и перезагрузить? (Y/N): 
 if /I not "!DV!"=="Y" goto :fail_vendor_ro
 "%ADB_EXE%" -s "%DEV%" disable-verity
-timeout /t 3 /nobreak >nul
+call :wait 3
 echo.
 echo Перезагрузка устройства...
 %ADB% reboot
 echo Ожидание 120 секунд...
-timeout /t 120 /nobreak >nul
+call :wait 120
 if "%MODE%"=="wifi" goto :verity_new_ip
 "%ADB_EXE%" wait-for-device
 goto :verity_remount
@@ -95,9 +115,9 @@ set ADB="%ADB_EXE%" -s "!DEV!"
 call :connect_retry "!DEV!" 10
 if errorlevel 1 goto :fail_conn
 :verity_remount
-timeout /t 30 /nobreak >nul
+call :wait 30
 %ADB% root
-timeout /t 3 /nobreak >nul
+call :wait 3
 if "%MODE%"=="wifi" call :connect_retry "!DEV!" 5
 %ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
 %ADB% shell "mount | grep ' /vendor '" | find "rw" >nul
@@ -146,18 +166,17 @@ echo   OK: устройство перезагружается
 
 echo.
 echo [7/7] Ожидание загрузки устройства
-echo   150 секунд = 90 сек sleep в led_startup.sh + запас на загрузку
-echo.
-timeout /t 150 /nobreak
+echo   Ждём boot_completed, затем реальный запуск сервисов
+echo   (led_startup.sh стартует их через 90 сек после загрузки)
 echo.
 if "%MODE%"=="wifi" goto :final_wifi
 "%ADB_EXE%" wait-for-device
 echo   OK: USB-устройство подключено
-goto :final_check
+goto :final_root
 
 :final_wifi
 call :connect_retry "%DEV%" 3
-if not errorlevel 1 goto :final_check
+if not errorlevel 1 goto :final_root
 set "IPONLY="
 for /f "tokens=1 delims=:" %%a in ("%DEV%") do set "IPONLY=%%a"
 if "%DEV%"=="%IPONLY%:5555" goto :ask_new_ip
@@ -166,7 +185,7 @@ if errorlevel 1 goto :ask_new_ip
 set "DEV=%IPONLY%:5555"
 set ADB="%ADB_EXE%" -s "%IPONLY%:5555"
 echo   Адрес изменился, используем !DEV!
-goto :final_check
+goto :final_root
 
 :ask_new_ip
 echo.
@@ -183,6 +202,17 @@ set "DEV=!NEW_IP!"
 set ADB="%ADB_EXE%" -s "!DEV!"
 call :connect_retry "!DEV!" 5
 if errorlevel 1 goto :skip_verify
+goto :final_root
+
+:final_root
+%ADB% root >nul 2>&1
+call :wait 3
+"%ADB_EXE%" wait-for-device
+call :wait_boot 180
+echo.
+echo   Ожидание запуска фоновых сервисов...
+call :wait_pid watchdog.pid Watchdog 150
+call :wait_pid cache_cleaner.pid Cleaner 60
 goto :final_check
 
 :final_check
@@ -240,7 +270,7 @@ set "ATTEMPT=0"
 set /a ATTEMPT+=1
 echo   Попытка подключения !ATTEMPT!/%MAX%...
 "%ADB_EXE%" connect %TARGET% >nul 2>&1
-timeout /t 2 /nobreak >nul
+call :wait 2
 "%ADB_EXE%" -s %TARGET% shell id >nul 2>&1
 if not errorlevel 1 goto :retry_ok
 if !ATTEMPT! LSS %MAX% goto :retry_loop
@@ -248,6 +278,71 @@ exit /b 1
 :retry_ok
 echo   OK: подключено
 exit /b 0
+
+:wait
+REM Пауза %1 секунд. ping вместо timeout: timeout завершается
+REM сразу при перенаправленном stdin (неинтерактивный запуск).
+set /a "WN=%~1+1"
+ping -n %WN% 127.0.0.1 >nul
+goto :eof
+
+:vendor_write_test
+REM Решающая проверка записи в /vendor (флаги mount могут обманывать)
+"%ADB_EXE%" -s "%DEV%" shell "touch /vendor/etc/init/.wtest && rm /vendor/etc/init/.wtest && echo WRITE_OK" > "%TEMP%\led_wtest.txt" 2>nul
+findstr /B /C:"WRITE_OK" "%TEMP%\led_wtest.txt" >nul 2>&1
+if errorlevel 1 goto :vwt_fail
+del "%TEMP%\led_wtest.txt" >nul 2>&1
+exit /b 0
+:vwt_fail
+del "%TEMP%\led_wtest.txt" >nul 2>&1
+exit /b 1
+
+:wait_boot
+REM %1 = максимум секунд; ждёт sys.boot_completed=1
+set "WB_MAX=%~1"
+set /a WB_DONE=0
+:wb_loop
+"%ADB_EXE%" -s "%DEV%" shell getprop sys.boot_completed > "%TEMP%\led_boot.txt" 2>nul
+findstr /B /C:"1" "%TEMP%\led_boot.txt" >nul 2>&1
+if not errorlevel 1 goto :wb_ok
+if !WB_DONE! GEQ %WB_MAX% goto :wb_timeout
+call :wait 5
+set /a WB_DONE+=5
+goto :wb_loop
+:wb_ok
+del "%TEMP%\led_boot.txt" >nul 2>&1
+echo   OK: система загружена (boot_completed=1)
+exit /b 0
+:wb_timeout
+del "%TEMP%\led_boot.txt" >nul 2>&1
+echo   ВНИМАНИЕ: boot_completed не получен за %WB_MAX% сек
+exit /b 1
+
+:wait_pid
+REM %1=PID-файл %2=метка %3=макс секунд; ждёт живой процесс
+set "WP_FILE=%~1"
+set "WP_LBL=%~2"
+set "WP_MAX=%~3"
+set /a WP_DONE=0
+:wp_loop
+set "WP_STATE="
+"%ADB_EXE%" -s "%DEV%" shell "P=$(cat /data/local/tmp/scripts/%WP_FILE% 2>/dev/null); P=${P:-0}; if [ $P -eq 0 ] 2>/dev/null; then echo MISSING; elif kill -0 $P 2>/dev/null; then echo ALIVE:$P; else echo DEAD:$P; fi" > "%TEMP%\led_wp.txt" 2>nul
+for /f "usebackq tokens=1 delims=:" %%a in ("%TEMP%\led_wp.txt") do set "WP_STATE=%%a"
+if "!WP_STATE!"=="ALIVE" goto :wp_ok
+if !WP_DONE! GEQ %WP_MAX% goto :wp_timeout
+call :wait 5
+set /a WP_DONE+=5
+goto :wp_loop
+:wp_ok
+set "WP_PID="
+for /f "usebackq tokens=2 delims=:" %%a in ("%TEMP%\led_wp.txt") do set "WP_PID=%%a"
+del "%TEMP%\led_wp.txt" >nul 2>&1
+echo   OK: %WP_LBL% жив - PID !WP_PID!
+exit /b 0
+:wp_timeout
+del "%TEMP%\led_wp.txt" >nul 2>&1
+echo   ВНИМАНИЕ: %WP_LBL% не поднялся за %WP_MAX% сек
+exit /b 1
 
 :fix_lf
 set "RP=%~1"
