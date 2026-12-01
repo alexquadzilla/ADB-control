@@ -313,6 +313,15 @@ call :check_empty "%OUT%\log.txt" "log.txt"
 "%ADB%" -s "%SERIAL%" shell "cat /data/local/tmp/scripts/reboot_counter.txt 2>/dev/null" > "%OUT%\reboot_counter.txt" 2>&1
 "%ADB%" -s "%SERIAL%" shell "cat /data/local/tmp/scripts/last_clean_timestamp.txt 2>/dev/null" > "%OUT%\last_clean_timestamp.txt" 2>&1
 
+echo   [6/6] Kernel ring для сценария 1...
+mkdir "%OUT%\device_ring" 2>nul
+"%ADB%" -s "%SERIAL%" shell "ls %RINGDIR% 2>/dev/null" > "%TEMP%\fl_ring_ls.txt" 2>nul
+for /f "delims=" %%f in ('type "%TEMP%\fl_ring_ls.txt"') do "%ADB%" -s "%SERIAL%" pull "%RINGDIR%/%%f" "%OUT%\device_ring\%%f" >nul 2>&1
+del "%TEMP%\fl_ring_ls.txt" >nul 2>&1
+if exist "%OUT%\device_ring\ring_kernel.log" goto :snap_ring_ok
+"%ADB%" -s "%SERIAL%" shell "logcat -d -b kernel -v threadtime" > "%OUT%\device_ring\ring_kernel.log" 2>&1
+:snap_ring_ok
+
 echo.
 echo [SNAPSHOT] Готово: %OUT%  (финиш %TIME%)
 if /I "%RUN_MODE%"=="snapshot" goto :quit
