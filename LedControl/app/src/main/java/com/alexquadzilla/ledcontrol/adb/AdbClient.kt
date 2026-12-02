@@ -1,6 +1,7 @@
 package com.alexquadzilla.ledcontrol.adb
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
@@ -58,12 +59,18 @@ class AdbClient(private val key: AdbKey) {
         writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
         var pkt = readPacket()
         if (pkt.cmd == STLS) {
-            closeInternal()
-            error(
-                "Этот порт — Wireless Debugging (TLS), он не поддерживается. " +
-                "Откройте на экране классический порт 5555 (enable_network_adb.bat с USB) " +
-                "и подключитесь к нему."
-            )
+            // Wireless Debugging: TLS 1.3; доверие ключа обеспечивается pairing (AdbPairing)
+            writePacket(STLS, 1, 0, ByteArray(0))
+            val ssl = AdbTls.wrap(s, key.keyPair)
+            socket = ssl
+            ins = ssl.inputStream
+            outs = ssl.outputStream
+            pkt = readPacketSkipStls()
+            if (pkt.cmd != CNXN && pkt.cmd != OKAY) {
+                closeInternal()
+                error("TLS: экран не доверяет ключу приложения. Выполните сопряжение (Настройки → Сопряжение по коду) и повторите.")
+            }
+            writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
         } else if (pkt.cmd == AUTH && pkt.arg0 == 1) {
             val sig = key.signToken(pkt.data)
             writePacket(AUTH, 2, sig.size, sig)
@@ -206,6 +213,61 @@ class AdbClient(private val key: AdbKey) {
         val out = shell("sha256sum '$remotePath' 2>/dev/null")
         return out.trim().split(Regex("\\s+")).firstOrNull()?.lowercase() ?: ""
     }
+
+    suspend fun reconnect() {
+        connect(host, port)
+    }
+
+    /** Интерактивная shell-сессия: cd/export сохраняются между командами */
+    inner class ShellSession(private val onOutput: (String) -> Unit) {
+        private var local = 0
+        private var remote = 0
+        private var job: kotlinx.coroutines.Job? = null
+
+        suspend fun open() = mutex.withLock {
+            local = ++streamId
+            writePacket(OPEN, local, 0, "shell:\u0000".toByteArray())
+            val p = readPacketSkipStls()
+            remote = p.arg0
+            job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                while (true) {
+                    try {
+                        val pkt = readPacket()
+                        when (pkt.cmd) {
+                            WRTE -> {
+                                onOutput(String(pkt.data, Charsets.UTF_8))
+                                writePacket(OKAY, local, remote, ByteArray(0))
+                            }
+                            CLSE -> { onOutput("\n[сессия завершена]\n"); return@launch }
+                            else -> Unit
+                        }
+                    } catch (e: java.net.SocketTimeoutException) {
+                        // простой интерактивной сессии — не обрыв, продолжаем ждать
+                    } catch (e: Exception) {
+                        onOutput("\n[обрыв сессии: ${e.message}]\n")
+                        return@launch
+                    }
+                }
+            }
+        }
+
+        suspend fun send(text: String) = mutex.withLock {
+            writePacket(WRTE, local, remote, text.toByteArray(Charsets.UTF_8))
+        }
+
+        fun close() {
+            // корректно закрываем поток сессии (CLSE), чтобы читатель вышел
+            // и не перехватывал пакеты других shell-вызовов
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                try {
+                    mutex.withLock { writePacket(CLSE, local, remote, ByteArray(0)) }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun newSession(onOutput: (String) -> Unit): ShellSession = ShellSession(onOutput)
 
     fun disconnect() {
         closeInternal()

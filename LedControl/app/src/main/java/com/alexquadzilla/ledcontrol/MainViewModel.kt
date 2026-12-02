@@ -23,7 +23,8 @@ enum class ConnStatus { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
-    private var client = AdbClient(AdbKey.loadOrCreate(app.filesDir))
+    private var key = AdbKey.loadOrCreate(app.filesDir)
+    private var client = AdbClient(key)
     private var repo = DeviceRepository(client)
     private val prefs = app.getSharedPreferences("ledcontrol", Context.MODE_PRIVATE)
 
@@ -114,7 +115,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 logText = withContext(Dispatchers.IO) { repo.readLog(name) }
             } catch (e: Exception) {
-                logText = "Ошибка: ${e.message}"
+                // Broken pipe / обрыв: пробуем один реконнект и повтор
+                try {
+                    withContext(Dispatchers.IO) { client.reconnect() }
+                    logText = withContext(Dispatchers.IO) { repo.readLog(name) }
+                } catch (e2: Exception) {
+                    logText = "Ошибка: ${e2.message}. Соединение потеряно — переподключитесь на вкладке Статус."
+                    connStatus = ConnStatus.DISCONNECTED
+                    connMessage = "Соединение потеряно"
+                }
             } finally {
                 logBusy = false
             }
@@ -185,6 +194,200 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun actionClosePort() = runAction("Закрыть порт") {
         repo.closePort()
         "Порт 5555 закрыт, флаги сняты, adbd перезапущен. Сессия разорвана — это нормально."
+    }
+
+    // === Настройки: корневая папка (SAF) ===
+    var rootUri by mutableStateOf(prefs.getString("rootUri", "") ?: "")
+    fun updateRootUri(uri: String) {
+        rootUri = uri
+        prefs.edit().putString("rootUri", uri).apply()
+    }
+
+    // === Сопряжение по коду (TLS pairing) ===
+    var pairHost by mutableStateOf(prefs.getString("host", "") ?: "")
+    var pairPort by mutableStateOf("")
+    var pairCode by mutableStateOf("")
+    var pairBusy by mutableStateOf(false)
+    var pairResult by mutableStateOf<String?>(null)
+    fun pair() {
+        val port = pairPort.trim().toIntOrNull()
+        if (pairHost.isBlank() || port == null || pairCode.isBlank()) {
+            pairResult = "Укажите IP, порт сопряжения и 6-значный код с экрана"
+            return
+        }
+        viewModelScope.launch {
+            pairBusy = true; pairResult = null
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    com.alexquadzilla.ledcontrol.adb.AdbPairing.pair(
+                        pairHost.trim(), port, pairCode.trim(), key, key.userKeyString
+                    )
+                }
+                pairResult = if (ok) "Сопряжение выполнено. Подключитесь к TLS-порту Wireless Debugging на вкладке Статус."
+                else "Сопряжение не удалось"
+            } catch (e: Exception) {
+                pairResult = "Ошибка сопряжения: ${e.message}"
+            } finally {
+                pairBusy = false
+            }
+        }
+    }
+
+    // === Обновление скриптов с GitHub ===
+    var ghBusy by mutableStateOf(false)
+    var ghReport by mutableStateOf<String?>(null)
+    private var ghUpdates: List<com.alexquadzilla.ledcontrol.data.GitHubUpdater.ScriptUpdate> = emptyList()
+    fun ghCheck() {
+        if (!isConnected || ghBusy) return
+        viewModelScope.launch {
+            ghBusy = true; ghReport = null
+            try {
+                ghUpdates = withContext(Dispatchers.IO) {
+                    com.alexquadzilla.ledcontrol.data.GitHubUpdater(client).check()
+                }
+                ghReport = ghUpdates.joinToString("\n") {
+                    (if (it.needsUpdate) "[!] " else "[ok] ") + it.name +
+                        (if (it.needsUpdate) " — есть новая версия" else " — актуален")
+                }
+            } catch (e: Exception) {
+                ghReport = "Ошибка GitHub: ${e.message}"
+            } finally {
+                ghBusy = false
+            }
+        }
+    }
+    fun ghApply() {
+        if (!isConnected || ghBusy) return
+        viewModelScope.launch {
+            ghBusy = true
+            try {
+                ghReport = withContext(Dispatchers.IO) {
+                    com.alexquadzilla.ledcontrol.data.GitHubUpdater(client).apply(ghUpdates)
+                }
+            } catch (e: Exception) {
+                ghReport = "Ошибка применения: ${e.message}"
+            } finally {
+                ghBusy = false
+            }
+        }
+    }
+
+    // === Диагностика: сбор + анализ ===
+    var diagOpen by mutableStateOf(false)
+    var diagName by mutableStateOf("")
+    var diagBusy by mutableStateOf(false)
+    var diagReport by mutableStateOf<String?>(null)
+    var diagSavedTo by mutableStateOf<String?>(null)
+    fun runDiag(context: Context) {
+        if (!isConnected || diagBusy) return
+        viewModelScope.launch {
+            diagBusy = true; diagReport = null; diagSavedTo = null
+            try {
+                val name = diagName.trim().ifBlank {
+                    SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                }
+                val cache = File(context.cacheDir, "diag_$name")
+                val diag = com.alexquadzilla.ledcontrol.data.Diag(client)
+                withContext(Dispatchers.IO) { diag.collect(cache) }
+                val report = withContext(Dispatchers.IO) { diag.analyze(cache) }
+                // сохраняем в выбранную корневую папку (SAF) или в app-external
+                val saved = withContext(Dispatchers.IO) { saveDiagToSaf(context, cache, name) }
+                diagSavedTo = saved
+                diagReport = report
+            } catch (e: Exception) {
+                diagReport = "Ошибка диагностики: ${e.message}"
+            } finally {
+                diagBusy = false
+            }
+        }
+    }
+    private fun saveDiagToSaf(context: Context, cache: File, name: String): String {
+        return try {
+            if (rootUri.isNotBlank()) {
+                val tree = androidx.documentfile.provider.DocumentFile.fromTreeUri(context, android.net.Uri.parse(rootUri))
+                val sub = tree?.createDirectory(name)
+                if (sub != null) {
+                    cache.walkTopDown().filter { it.isFile }.forEach { f ->
+                        val rel = f.relativeTo(cache).path.replace('\\', '/')
+                        val parts = rel.split("/")
+                        var dir: androidx.documentfile.provider.DocumentFile = sub
+                        for (p in parts.dropLast(1)) dir = dir.createDirectory(p) ?: dir
+                        val out = dir.createFile("text/plain", parts.last())
+                        out?.uri?.let { u ->
+                            context.contentResolver.openOutputStream(u)?.use { os -> f.inputStream().use { it.copyTo(os) } }
+                        }
+                    }
+                    return sub.uri.toString()
+                }
+            }
+            val ext = File(context.getExternalFilesDir(null), "diag/$name")
+            cache.copyRecursively(ext, overwrite = true)
+            ext.absolutePath
+        } catch (e: Exception) {
+            "не сохранено: ${e.message}"
+        }
+    }
+
+    // === Терминал (интерактивная сессия) ===
+    var termOutput by mutableStateOf("")
+    var termInput by mutableStateOf("")
+    var termHistory by mutableStateOf(listOf<String>())
+    private var session: AdbClient.ShellSession? = null
+    fun termOpen() {
+        if (!isConnected) return
+        viewModelScope.launch {
+            try {
+                termOutput = ""
+                val s = client.newSession { chunk -> termOutput += chunk }
+                session = s
+                withContext(Dispatchers.IO) { s.open() }
+            } catch (e: Exception) {
+                termOutput += "\n[не удалось открыть сессию: ${e.message}]\n"
+            }
+        }
+    }
+    fun termSend() {
+        val cmd = termInput
+        if (cmd.isBlank()) return
+        termInput = ""
+        termHistory = (termHistory + cmd).takeLast(50)
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { session?.send(cmd + "\n") }
+            } catch (e: Exception) {
+                termOutput += "\n[ошибка отправки: ${e.message}]\n"
+            }
+        }
+    }
+    fun termClose() {
+        session?.close()
+        session = null
+    }
+
+    private var prevTab = 0
+    fun onTabChanged(newTab: Int) {
+        if (prevTab == 4 && newTab != 4) termClose()
+        prevTab = newTab
+    }
+
+    // === Мониторинг Статуса (как led_dash, без дублей) ===
+    var autoRefresh by mutableStateOf(false)
+    var monLastClean by mutableStateOf("")
+    var monEvents by mutableStateOf("")
+    var monUse by mutableStateOf("")
+    fun refreshMonitor() {
+        if (!isConnected) return
+        viewModelScope.launch {
+            try {
+                val lc = withContext(Dispatchers.IO) { client.shell("cat /data/local/tmp/scripts/last_clean_timestamp.txt 2>/dev/null").trim() }
+                monLastClean = lc
+                val ev = withContext(Dispatchers.IO) { client.shell("tail -3 /data/local/tmp/scripts/watchdog.log 2>/dev/null") }
+                monEvents = ev
+                val use = withContext(Dispatchers.IO) { client.shell("df /data | tail -1 | awk '{print $5}' | tr -d '%'").trim() }
+                monUse = use
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun install() {

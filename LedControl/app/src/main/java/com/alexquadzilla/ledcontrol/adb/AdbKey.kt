@@ -48,6 +48,10 @@ class AdbKey(val keyPair: KeyPair) {
         }
     }
 
+    /** Строка публичного ключа как adb_auth_get_userkey() — для PeerInfo при pairing */
+    val userKeyString: String
+        get() = String(androidPublicKey, Charsets.UTF_8).trimEnd('\u0000')
+
     fun signToken(token: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
         cipher.init(Cipher.ENCRYPT_MODE, keyPair.private)

@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Lock
@@ -36,6 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Switch
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,6 +78,16 @@ fun StatusScreen(vm: MainViewModel) {
         return
     }
     val c = vm.check
+    LaunchedEffect(vm.autoRefresh, vm.isConnected) {
+        vm.refreshMonitor()
+        while (true) {
+            kotlinx.coroutines.delay(10000)
+            if (vm.autoRefresh && vm.isConnected) {
+                vm.refreshCheck()
+                vm.refreshMonitor()
+            }
+        }
+    }
     LazyColumn(
         Modifier.fillMaxSize().padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -162,6 +174,18 @@ fun StatusScreen(vm: MainViewModel) {
                     KeyValue("SELinux", c.selinux)
                     KeyValue("/data", c.storage)
                     KeyValue("Счётчик ребутов", c.rebootCounter.ifBlank { "0 — сбоев не было" })
+                }
+            }
+            item {
+                SectionCard("Мониторинг (как led_dash)") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Автообновление 10 с", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = vm.autoRefresh, onCheckedChange = { vm.autoRefresh = it })
+                    }
+                    KeyValue("Заполненность /data", (vm.monUse.ifBlank { "—" }) + "%")
+                    KeyValue("Последняя очистка", vm.monLastClean.ifBlank { "нет данных" })
+                    Text("События watchdog:", style = MaterialTheme.typography.bodySmall)
+                    Text(vm.monEvents.ifBlank { "—" }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -332,6 +356,10 @@ fun ActionsScreen(vm: MainViewModel) {
                 "Снимает флаги обслуживания, закрывает порт, перезапускает adbd. Сессия оборвётся."
             ) { confirm = "close" }
             ActionCard(
+                Icons.Filled.Description, "Собрать и анализировать логи",
+                "Снапшот логов + анализ по 6 сценариям (как led_diag). Папка именуется, отчёт можно скопировать."
+            ) { vm.diagOpen = true }
+            ActionCard(
                 Icons.Filled.PowerSettingsNew, "Перезагрузить экран",
                 "Полная перезагрузка устройства (~40-60 сек)."
             ) { confirm = "reboot" }
@@ -441,8 +469,7 @@ fun LogsScreen(vm: MainViewModel) {
             InfoCard("Нет подключения", "Подключитесь к экрану на вкладке «Статус».", Orange)
         } else {
             Box(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState()).padding(12.dp)
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)
             ) {
                 Text(
                     vm.logText.ifBlank { "[пусто]" },

@@ -13,6 +13,8 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Circle
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.alexquadzilla.ledcontrol.ui.ActionsScreen
 import com.alexquadzilla.ledcontrol.ui.InstallScreen
@@ -60,6 +63,12 @@ fun MainApp(vm: MainViewModel) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    // при уходе с Терминала закрываем сессию, иначе её читатель
+    // перехватывает пакеты других shell-вызовов (Логи/Статус/Диагностика)
+    androidx.compose.runtime.LaunchedEffect(tab) {
+        vm.onTabChanged(tab)
+    }
+
     LaunchedEffect(vm.actionResult) {
         vm.actionResult?.let { snackbarHostState.showSnackbar(it) }
     }
@@ -81,6 +90,9 @@ fun MainApp(vm: MainViewModel) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { tab = 5 }) {
+                        Icon(Icons.Filled.Settings, contentDescription = "Настройки")
+                    }
                     Icon(
                         Icons.Filled.Circle,
                         contentDescription = null,
@@ -101,35 +113,45 @@ fun MainApp(vm: MainViewModel) {
                     selected = tab == 0,
                     onClick = { tab = 0 },
                     icon = { Icon(Icons.Filled.MonitorHeart, contentDescription = null) },
-                    label = { Text("Статус") }
+                    label = { Text("Статус", maxLines = 1, softWrap = false, fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
                     icon = { Icon(Icons.Filled.Build, contentDescription = null) },
-                    label = { Text("Действия") }
+                    label = { Text("Действия", maxLines = 1, softWrap = false, fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
                     icon = { Icon(Icons.Filled.Description, contentDescription = null) },
-                    label = { Text("Логи") }
+                    label = { Text("Логи", maxLines = 1, softWrap = false, fontSize = 11.sp) }
                 )
                 NavigationBarItem(
                     selected = tab == 3,
                     onClick = { tab = 3 },
                     icon = { Icon(Icons.Filled.InstallMobile, contentDescription = null) },
-                    label = { Text("Установка") }
+                    label = { Text("Установка", maxLines = 1, softWrap = false, fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = tab == 4,
+                    onClick = { tab = 4 },
+                    icon = { Icon(Icons.Filled.Terminal, contentDescription = null) },
+                    label = { Text("Терминал", maxLines = 1, softWrap = false, fontSize = 11.sp) }
                 )
             }
         }
     ) { padding ->
         Box(Modifier.padding(padding)) {
-            when (tab) {
+            if (vm.diagOpen) {
+                com.alexquadzilla.ledcontrol.ui.DiagScreen(vm)
+            } else when (tab) {
                 0 -> StatusScreen(vm)
                 1 -> ActionsScreen(vm)
                 2 -> LogsScreen(vm)
                 3 -> InstallScreen(vm)
+                4 -> com.alexquadzilla.ledcontrol.ui.TerminalScreen(vm)
+                5 -> com.alexquadzilla.ledcontrol.ui.SettingsScreen(vm)
             }
         }
     }
