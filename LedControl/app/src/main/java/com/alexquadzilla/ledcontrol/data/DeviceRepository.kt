@@ -220,6 +220,7 @@ class DeviceRepository(private val client: AdbClient) {
                 progress("Перезагрузка для применения overlayfs...")
                 reboot()
                 if (!waitReconnect(progress, 180)) return false
+                if (!waitBoot(progress, 180)) return false
                 if (!client.ensureRoot { progress(it) }) {
                     progress("ОШИБКА: root после перезагрузки не получен")
                     return false
@@ -252,14 +253,13 @@ class DeviceRepository(private val client: AdbClient) {
         progress("Перезагрузка для регистрации init-сервиса...")
         reboot()
         if (!waitReconnect(progress, 180)) return false
+        progress("Ожидание загрузки системы (boot_completed)...")
+        if (!waitBoot(progress, 180)) return false
         // после ребута adbd возвращается как shell: PID-файлы и логи читаются только root
         if (!client.ensureRoot { progress(it) }) {
             progress("ОШИБКА: root после перезагрузки не получен")
             return false
         }
-
-        progress("Ожидание загрузки системы (boot_completed)...")
-        if (!waitBoot(progress, 180)) return false
 
         progress("Ожидание запуска сервисов (led_startup: sleep 90)...")
         val wd = waitPid("watchdog.pid", "Watchdog", 150, progress)

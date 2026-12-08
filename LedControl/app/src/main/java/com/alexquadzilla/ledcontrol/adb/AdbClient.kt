@@ -234,17 +234,17 @@ class AdbClient(private val key: AdbKey) {
         val id = shell("id")
         if (id.contains("uid=0")) return true
         log("adbd не root, запрашиваю повышение...")
-        try {
-            // root: перезапускает adbd и рвёт соединение — ответ не ждём
-            mutex.withLock {
-                val local = ++streamId
-                writePacket(OPEN, local, 0, "root:\u0000".toByteArray())
+        // Сразу после ребута adbd может быть ещё не готов повыситьcя по TCP,
+        // поэтому шлём root: повторно на каждой попытке, а не один раз.
+        repeat(15) { i ->
+            try {
+                mutex.withLock {
+                    val local = ++streamId
+                    writePacket(OPEN, local, 0, "root:\u0000".toByteArray())
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
-        }
-        delay(2500)
-        repeat(12) {
-            delay(2500)
+            delay(3000)
             try {
                 connect(host, port)
                 if (shell("id").contains("uid=0")) {
@@ -253,6 +253,7 @@ class AdbClient(private val key: AdbKey) {
                 }
             } catch (_: Exception) {
             }
+            delay(1500)
         }
         return false
     }
