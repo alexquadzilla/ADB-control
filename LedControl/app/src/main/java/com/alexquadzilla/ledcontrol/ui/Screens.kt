@@ -202,9 +202,10 @@ private fun ConnectionCard(vm: MainViewModel) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Подключение к экрану", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Экран и телефон должны быть в одной сети. Порт 5555 должен быть открыт " +
-                    "(enable_network_adb.bat с USB или кнопка «Открыть порт» в приложении). " +
-                    "Порты Wireless Debugging (случайные, TLS) не поддерживаются.",
+                    "Экран и телефон должны быть в одной сети. Классический порт (по умолчанию 5555) " +
+                    "открывается через enable_network_adb.bat с USB или кнопкой «Открыть порт». " +
+                    "Поддерживается и Wireless Debugging (TLS, случайный порт): ключ приложения должен быть " +
+                    "доверенным — сопряжение по коду в Настройках.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(

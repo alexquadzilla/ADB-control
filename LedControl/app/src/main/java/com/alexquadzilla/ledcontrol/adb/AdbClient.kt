@@ -1,5 +1,6 @@
 package com.alexquadzilla.ledcontrol.adb
 
+import android.util.Log
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -26,8 +27,19 @@ class AdbClient(private val key: AdbKey) {
         private const val OKAY = 0x59414b4f
         private const val CLSE = 0x45534c43
         private const val WRTE = 0x45545257
-        private const val A_VERSION = 0x01000000
+        private const val A_VERSION = 0x01000001
+        private const val A_STLS_VERSION = 0x01000000
         private const val MAX_PAYLOAD = 256 * 1024
+        private const val TAG = "LedControlAdb"
+    }
+
+    private fun logPkt(prefix: String, p: Packet) {
+        val name = when (p.cmd) {
+            CNXN -> "CNXN"; AUTH -> "AUTH"; STLS -> "STLS"; OPEN -> "OPEN"
+            OKAY -> "OKAY"; CLSE -> "CLSE"; WRTE -> "WRTE"
+            else -> "0x${p.cmd.toString(16)}"
+        }
+        Log.d(TAG, "$prefix $name arg0=${p.arg0} arg1=${p.arg1} len=${p.data.size}")
     }
 
     private class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val data: ByteArray)
@@ -58,19 +70,24 @@ class AdbClient(private val key: AdbKey) {
 
         writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
         var pkt = readPacket()
+        logPkt("connect: first", pkt)
         if (pkt.cmd == STLS) {
             // Wireless Debugging: TLS 1.3; доверие ключа обеспечивается pairing (AdbPairing)
-            writePacket(STLS, 1, 0, ByteArray(0))
+            writePacket(STLS, A_STLS_VERSION, 0, ByteArray(0))
             val ssl = AdbTls.wrap(s, key.keyPair)
+            Log.d(TAG, "connect: TLS handshake done")
             socket = ssl
             ins = ssl.inputStream
             outs = ssl.outputStream
             pkt = readPacketSkipStls()
+            logPkt("connect: post-TLS", pkt)
             if (pkt.cmd != CNXN && pkt.cmd != OKAY) {
                 closeInternal()
-                error("TLS: экран не доверяет ключу приложения. Выполните сопряжение (Настройки → Сопряжение по коду) и повторите.")
+                error("TLS: неожиданный ответ adbd после handshake (0x${pkt.cmd.toString(16)}).")
             }
-            writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
+            // AOSP-клиент после TLS НЕ шлёт повторный CNXN: adbd уже online и сам
+            // прислал CNXN. Лишний CNXN вызывает handle_offline в adbd и обрыв.
+            Log.d(TAG, "connect: TLS online (no extra CNXN)")
         } else if (pkt.cmd == AUTH && pkt.arg0 == 1) {
             val sig = key.signToken(pkt.data)
             writePacket(AUTH, 2, sig.size, sig)
