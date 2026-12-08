@@ -333,16 +333,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var termInput by mutableStateOf("")
     var termHistory by mutableStateOf(listOf<String>())
     private var session: AdbClient.ShellSession? = null
+    private val termLock = Any()
+    // читатель сессии пишет из IO-потока; синхронизируем и ограничиваем буфер,
+    // иначе длинная сессия раздувает память и теряет чанки при конкурентной записи
+    private fun termAppend(s: String) {
+        synchronized(termLock) {
+            val combined = termOutput + s
+            termOutput = if (combined.length > 120_000) combined.takeLast(100_000) else combined
+        }
+    }
     fun termOpen() {
         if (!isConnected) return
         viewModelScope.launch {
             try {
-                termOutput = ""
-                val s = client.newSession { chunk -> termOutput += chunk }
+                synchronized(termLock) { termOutput = "" }
+                val s = client.newSession { chunk -> termAppend(chunk) }
                 session = s
                 withContext(Dispatchers.IO) { s.open() }
             } catch (e: Exception) {
-                termOutput += "\n[не удалось открыть сессию: ${e.message}]\n"
+                termAppend("\n[не удалось открыть сессию: ${e.message}]\n")
             }
         }
     }
@@ -355,7 +364,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 withContext(Dispatchers.IO) { session?.send(cmd + "\n") }
             } catch (e: Exception) {
-                termOutput += "\n[ошибка отправки: ${e.message}]\n"
+                termAppend("\n[ошибка отправки: ${e.message}]\n")
             }
         }
     }

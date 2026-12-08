@@ -18,9 +18,13 @@ class Diag(private val client: AdbClient) {
         dir.mkdirs()
         val got = mutableListOf<String>()
         suspend fun pullText(name: String, cmd: String) {
-            val out = client.shell(cmd, 60000)
-            File(dir, name).writeText(out)
-            got.add(name)
+            try {
+                val out = client.shell(cmd, 60000)
+                File(dir, name).writeText(out)
+                got.add(name)
+            } catch (_: Exception) {
+                // сбой одной команды не прерывает весь снапшот; analyze отметит файл отсутствующим
+            }
         }
         pullText("log.txt", "logcat -d -v threadtime -t 4000")
         pullText("dropbox.txt", "dumpsys dropbox --print")
@@ -41,14 +45,22 @@ class Diag(private val client: AdbClient) {
         pullText("last_clean_timestamp.txt", "cat $SDIR/last_clean_timestamp.txt 2>/dev/null")
         // kernel ring (сценарий 1)
         val ringDir = File(dir, "device_ring"); ringDir.mkdirs()
-        File(ringDir, "ring_kernel.log").writeText(client.shell("logcat -d -b kernel -v threadtime", 60000))
-        got.add("device_ring/ring_kernel.log")
+        try {
+            File(ringDir, "ring_kernel.log").writeText(client.shell("logcat -d -b kernel -v threadtime", 60000))
+            got.add("device_ring/ring_kernel.log")
+        } catch (_: Exception) {
+        }
         // pstore
         val pstore = File(dir, "pstore"); pstore.mkdirs()
-        val ps = client.shell("ls /sys/fs/pstore 2>/dev/null")
-        for (f in ps.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
-            File(pstore, f).writeText(client.shell("cat /sys/fs/pstore/$f 2>/dev/null", 30000))
-            got.add("pstore/$f")
+        val ps = try { client.shell("ls /sys/fs/pstore 2>/dev/null") } catch (_: Exception) { "" }
+        for (raw in ps.lines().map { it.trim() }.filter { it.isNotEmpty() }) {
+            val f = raw.substringAfterLast('/')
+            if (f.isEmpty() || f == "." || f == "..") continue
+            try {
+                File(pstore, f).writeText(client.shell("cat /sys/fs/pstore/$f 2>/dev/null", 30000))
+                got.add("pstore/$f")
+            } catch (_: Exception) {
+            }
         }
         return got
     }

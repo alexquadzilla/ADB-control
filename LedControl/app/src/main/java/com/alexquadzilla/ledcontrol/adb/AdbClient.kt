@@ -1,10 +1,19 @@
 package com.alexquadzilla.ledcontrol.adb
 
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -14,8 +23,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Минимальный ADB-клиент по TCP: handshake CNXN/AUTH, shell-сервис,
- * последовательные команды через Mutex. Протокол — как в AOSP system/core/adb.
+ * Минимальный ADB-клиент по TCP/TLS: handshake CNXN/AUTH/STLS, shell-сервис.
+ *
+ * Над сокетом работает ЕДИНСТВЕННЫЙ читатель (readerJob), который демультиплексирует
+ * входящие пакеты по локальному id стрима в каналы. Это исключает гонку, когда
+ * интерактивная сессия и shell-команды читают из сокета одновременно. Все записи
+ * атомарны и сериализованы на writeLock. Протокол — как в AOSP system/core/adb.
  */
 class AdbClient(private val key: AdbKey) {
 
@@ -33,22 +46,21 @@ class AdbClient(private val key: AdbKey) {
         private const val TAG = "LedControlAdb"
     }
 
-    private fun logPkt(prefix: String, p: Packet) {
-        val name = when (p.cmd) {
-            CNXN -> "CNXN"; AUTH -> "AUTH"; STLS -> "STLS"; OPEN -> "OPEN"
-            OKAY -> "OKAY"; CLSE -> "CLSE"; WRTE -> "WRTE"
-            else -> "0x${p.cmd.toString(16)}"
-        }
-        Log.d(TAG, "$prefix $name arg0=${p.arg0} arg1=${p.arg1} len=${p.data.size}")
-    }
-
     private class Packet(val cmd: Int, val arg0: Int, val arg1: Int, val data: ByteArray)
 
     private var socket: Socket? = null
     private var ins: InputStream? = null
     private var outs: OutputStream? = null
     private val mutex = Mutex()
+    private val writeLock = Any()
     private var streamId = 0
+
+    // демультиплексирование: local id -> канал пакетов стрима
+    private val handlerLock = Any()
+    private val handlers = HashMap<Int, Channel<Packet>>()
+    private var readerJob: Job? = null
+    private var readerEpoch = 0
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var host: String = ""
         private set
@@ -70,7 +82,6 @@ class AdbClient(private val key: AdbKey) {
 
         writePacket(CNXN, A_VERSION, MAX_PAYLOAD, "host::\u0000".toByteArray())
         var pkt = readPacket()
-        logPkt("connect: first", pkt)
         if (pkt.cmd == STLS) {
             // Wireless Debugging: TLS 1.3; доверие ключа обеспечивается pairing (AdbPairing)
             writePacket(STLS, A_STLS_VERSION, 0, ByteArray(0))
@@ -80,14 +91,13 @@ class AdbClient(private val key: AdbKey) {
             ins = ssl.inputStream
             outs = ssl.outputStream
             pkt = readPacketSkipStls()
-            logPkt("connect: post-TLS", pkt)
             if (pkt.cmd != CNXN && pkt.cmd != OKAY) {
                 closeInternal()
                 error("TLS: неожиданный ответ adbd после handshake (0x${pkt.cmd.toString(16)}).")
             }
             // AOSP-клиент после TLS НЕ шлёт повторный CNXN: adbd уже online и сам
             // прислал CNXN. Лишний CNXN вызывает handle_offline в adbd и обрыв.
-            Log.d(TAG, "connect: TLS online (no extra CNXN)")
+            Log.d(TAG, "connect: TLS online")
         } else if (pkt.cmd == AUTH && pkt.arg0 == 1) {
             val sig = key.signToken(pkt.data)
             writePacket(AUTH, 2, sig.size, sig)
@@ -116,66 +126,96 @@ class AdbClient(private val key: AdbKey) {
         }
         this.host = host
         this.port = port
+        startReader()
     }
 
-    /** Выполнить shell-команду, вернуть объединённый stdout/stderr */
-    suspend fun shell(command: String, timeoutMs: Long = 30000): String = mutex.withLock {
-        val s = socket ?: error("Нет подключения")
-        val oldTimeout = s.soTimeout
-        s.soTimeout = (timeoutMs + 5000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        try {
-            val local = ++streamId
-            writePacket(OPEN, local, 0, "shell:$command\u0000".toByteArray())
-            var pkt = readPacketSkipStls()
-            if (pkt.cmd == CLSE) return@withLock ""
-            val buf = ByteArrayOutputStream()
-            val remote: Int
-            when (pkt.cmd) {
-                OKAY -> remote = pkt.arg0
-                WRTE -> {
-                    // некоторые adbd начинают поток данных без предшествующего OKAY
-                    remote = pkt.arg0
-                    buf.write(pkt.data)
-                    writePacket(OKAY, local, remote, ByteArray(0))
+    /** Единый читатель: диспетчеризует пакеты по каналам стримов. */
+    private fun startReader() {
+        val myIns = ins ?: return
+        val mySock = socket ?: return
+        val myEpoch = ++readerEpoch
+        readerJob = ioScope.launch {
+            try {
+                while (isActive) {
+                    val p = try {
+                        readPacket(myIns)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        continue // простой — не обрыв
+                    }
+                    if (p.cmd == STLS) continue
+                    // входящие OKAY/WRTE/CLSE несут arg1 = локальный id клиента
+                    val ch = synchronized(handlerLock) { handlers[p.arg1] }
+                    if (ch != null) {
+                        ch.trySend(p)
+                    } else if (p.cmd == WRTE || p.cmd == OKAY) {
+                        // осиротевший стрим — закрываем на стороне adbd
+                        try { writePacket(CLSE, p.arg1, p.arg0, ByteArray(0)) } catch (_: Exception) {}
+                    }
                 }
-                else -> error("OPEN отклонён: 0x${pkt.cmd.toString(16)}")
+            } catch (_: Exception) {
+                // соединение закрыто/оборвано
+            } finally {
+                if (myEpoch == readerEpoch) {
+                    synchronized(handlerLock) {
+                        handlers.values.forEach { it.close() }
+                        handlers.clear()
+                    }
+                    try { mySock.close() } catch (_: Exception) {}
+                }
             }
+        }
+    }
+
+    /** Выполнить shell-команду, вернуть объединённый stdout/stderr.
+     *  При таймауте стрим закрывается (CLSE), чтобы adbd не слал в него дальше. */
+    suspend fun shell(command: String, timeoutMs: Long = 30000): String = mutex.withLock {
+        if (socket == null) error("Нет подключения")
+        val local = ++streamId
+        val ch = Channel<Packet>(Channel.UNLIMITED)
+        synchronized(handlerLock) { handlers[local] = ch }
+        try {
+            writePacket(OPEN, local, 0, "shell:$command\u0000".toByteArray())
+            val buf = ByteArrayOutputStream()
+            var remote = 0
+            var closed = false
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
-                pkt = readPacket()
-                when (pkt.cmd) {
+                val p = recv(ch, deadline - System.currentTimeMillis()) ?: break
+                when (p.cmd) {
+                    OKAY -> remote = p.arg0
                     WRTE -> {
-                        buf.write(pkt.data)
+                        remote = p.arg0
+                        buf.write(p.data)
                         writePacket(OKAY, local, remote, ByteArray(0))
                     }
                     CLSE -> {
-                        writePacket(CLSE, local, remote, ByteArray(0))
+                        writePacket(CLSE, local, p.arg0, ByteArray(0))
+                        closed = true
                         break
                     }
-                    OKAY -> Unit
                     else -> Unit
                 }
             }
-            drain(s)
+            if (!closed) closeStream(local, remote)
             buf.toString(Charsets.UTF_8.name())
         } finally {
-            try { s.soTimeout = oldTimeout } catch (_: Exception) {}
+            synchronized(handlerLock) { handlers.remove(local) }
+            ch.close()
         }
     }
 
-    /** Сброс остаточных пакетов закрытого потока, чтобы не загрязнять следующий */
-    private fun drain(s: Socket) {
-        val old = s.soTimeout
-        s.soTimeout = 150
-        try {
-            repeat(16) {
-                val p = readPacket()
-                if (p.cmd == CLSE) writePacket(CLSE, p.arg1, p.arg0, ByteArray(0))
-            }
-        } catch (_: Exception) {
-            // таймаут = остатков нет
+    /** Приём пакета из канала с дедлайном; null при таймауте или закрытии канала. */
+    private suspend fun recv(ch: Channel<Packet>, timeoutMs: Long): Packet? {
+        if (timeoutMs <= 0) return null
+        return try {
+            withTimeoutOrNull(timeoutMs) { ch.receive() }
+        } catch (e: ClosedReceiveChannelException) {
+            null
         }
-        try { s.soTimeout = old } catch (_: Exception) {}
+    }
+
+    private fun closeStream(local: Int, remote: Int) {
+        try { writePacket(CLSE, local, remote, ByteArray(0)) } catch (_: Exception) {}
     }
 
     /** Команда с маркером кода возврата: Pair(output, exitCode) */
@@ -195,13 +235,12 @@ class AdbClient(private val key: AdbKey) {
         if (id.contains("uid=0")) return true
         log("adbd не root, запрашиваю повышение...")
         try {
+            // root: перезапускает adbd и рвёт соединение — ответ не ждём
             mutex.withLock {
                 val local = ++streamId
                 writePacket(OPEN, local, 0, "root:\u0000".toByteArray())
-                readPacket()
             }
         } catch (_: Exception) {
-            // adbd перезапускается и рвёт соединение — это нормально
         }
         delay(2500)
         repeat(12) {
@@ -235,51 +274,61 @@ class AdbClient(private val key: AdbKey) {
         connect(host, port)
     }
 
-    /** Интерактивная shell-сессия: cd/export сохраняются между командами */
+    /** Интерактивная shell-сессия: cd/export сохраняются между командами.
+     *  Пакеты доставляет единый читатель через канал, отдельного читателя сокета нет. */
     inner class ShellSession(private val onOutput: (String) -> Unit) {
         private var local = 0
         private var remote = 0
-        private var job: kotlinx.coroutines.Job? = null
+        private var ch: Channel<Packet>? = null
+        private var job: Job? = null
 
         suspend fun open() = mutex.withLock {
+            if (socket == null) error("Нет подключения")
             local = ++streamId
+            val c = Channel<Packet>(Channel.UNLIMITED)
+            ch = c
+            synchronized(handlerLock) { handlers[local] = c }
             writePacket(OPEN, local, 0, "shell:\u0000".toByteArray())
-            val p = readPacketSkipStls()
-            remote = p.arg0
-            job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                while (true) {
-                    try {
-                        val pkt = readPacket()
-                        when (pkt.cmd) {
+            val first = recv(c, 8000)
+            if (first != null && (first.cmd == OKAY || first.cmd == WRTE)) remote = first.arg0
+            job = ioScope.launch {
+                if (first != null && first.cmd == WRTE) {
+                    onOutput(String(first.data, Charsets.UTF_8))
+                    writePacket(OKAY, local, remote, ByteArray(0))
+                }
+                try {
+                    for (p in c) {
+                        when (p.cmd) {
                             WRTE -> {
-                                onOutput(String(pkt.data, Charsets.UTF_8))
+                                onOutput(String(p.data, Charsets.UTF_8))
                                 writePacket(OKAY, local, remote, ByteArray(0))
                             }
-                            CLSE -> { onOutput("\n[сессия завершена]\n"); return@launch }
+                            CLSE -> {
+                                onOutput("\n[сессия завершена]\n")
+                                break
+                            }
                             else -> Unit
                         }
-                    } catch (e: java.net.SocketTimeoutException) {
-                        // простой интерактивной сессии — не обрыв, продолжаем ждать
-                    } catch (e: Exception) {
-                        onOutput("\n[обрыв сессии: ${e.message}]\n")
-                        return@launch
                     }
+                } catch (_: Exception) {
                 }
             }
         }
 
-        suspend fun send(text: String) = mutex.withLock {
+        suspend fun send(text: String) {
             writePacket(WRTE, local, remote, text.toByteArray(Charsets.UTF_8))
         }
 
         fun close() {
-            // корректно закрываем поток сессии (CLSE), чтобы читатель вышел
-            // и не перехватывал пакеты других shell-вызовов
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                try {
-                    mutex.withLock { writePacket(CLSE, local, remote, ByteArray(0)) }
-                } catch (_: Exception) {
-                }
+            val c = ch
+            val j = job
+            ch = null
+            job = null
+            ioScope.launch {
+                try { writePacket(CLSE, local, remote, ByteArray(0)) } catch (_: Exception) {}
+                synchronized(handlerLock) { handlers.remove(local) }
+                c?.close()
+                j?.cancelAndJoin()
             }
         }
     }
@@ -291,10 +340,19 @@ class AdbClient(private val key: AdbKey) {
     }
 
     private fun closeInternal() {
+        // epoch-защита: старый читатель (на захваченных потоках) не тронет новое соединение
+        readerEpoch++
+        val job = readerJob
+        readerJob = null
+        job?.cancel()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         ins = null
         outs = null
+        synchronized(handlerLock) {
+            handlers.values.forEach { it.close() }
+            handlers.clear()
+        }
     }
 
     private fun writePacket(cmd: Int, arg0: Int, arg1: Int, data: ByteArray) {
@@ -308,9 +366,14 @@ class AdbClient(private val key: AdbKey) {
         header.putInt(data.size)
         header.putInt((checksum and 0xFFFFFFFFL).toInt())
         header.putInt(cmd xor -0x1)
-        o.write(header.array())
-        if (data.isNotEmpty()) o.write(data)
-        o.flush()
+        // единый буфер + одна запись под writeLock: пакет не разрывается
+        val frame = ByteArray(24 + data.size)
+        System.arraycopy(header.array(), 0, frame, 0, 24)
+        if (data.isNotEmpty()) System.arraycopy(data, 0, frame, 24, data.size)
+        synchronized(writeLock) {
+            o.write(frame)
+            o.flush()
+        }
     }
 
     /** Чтение пакета с пропуском повторных STLS (adbd шлёт их на CNXN поверх TLS) */
@@ -324,8 +387,9 @@ class AdbClient(private val key: AdbKey) {
         return p
     }
 
-    private fun readPacket(): Packet {
-        val i = ins ?: error("Нет соединения")
+    private fun readPacket(): Packet = readPacket(ins ?: error("Нет соединения"))
+
+    private fun readPacket(i: InputStream): Packet {
         val header = ByteArray(24)
         readFully(i, header)
         val hb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
