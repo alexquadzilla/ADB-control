@@ -62,11 +62,14 @@ echo.
 echo   overlayfs настроен, для применения нужна перезагрузка...
 %ADB% reboot
 call :wait 5
-"%ADB_EXE%" wait-for-device
+if "%MODE%"=="wifi" goto :rr_wifi
+"%ADB_EXE%" -s "%DEV%" wait-for-device
+goto :rr_boot
+:rr_wifi
+call :connect_retry "%DEV%" 5
+:rr_boot
 call :wait_boot 180
-%ADB% root >nul 2>&1
-call :wait 3
-"%ADB_EXE%" wait-for-device
+call :ensure_root
 %ADB% shell "mount -o rw,remount /vendor" >nul 2>&1
 call :vendor_write_test
 if not errorlevel 1 goto :mount_ok
@@ -170,7 +173,7 @@ echo   Ждём boot_completed, затем реальный запуск сер�
 echo   (led_startup.sh стартует их через 90 сек после загрузки)
 echo.
 if "%MODE%"=="wifi" goto :final_wifi
-"%ADB_EXE%" wait-for-device
+"%ADB_EXE%" -s "%DEV%" wait-for-device
 echo   OK: USB-устройство подключено
 goto :final_root
 
@@ -205,10 +208,12 @@ if errorlevel 1 goto :skip_verify
 goto :final_root
 
 :final_root
-%ADB% root >nul 2>&1
-call :wait 3
-"%ADB_EXE%" wait-for-device
+REM Сначала полная загрузка, затем root: сразу после ребута adbd по TCP
+REM может быть ещё не готов повыситьcя (проверено на устройстве).
 call :wait_boot 180
+call :ensure_root
+if errorlevel 1 goto :fail_root
+echo   OK: uid=0 root
 echo.
 echo   Ожидание запуска фоновых сервисов...
 call :wait_pid watchdog.pid Watchdog 150
@@ -285,6 +290,31 @@ REM сразу при перенаправленном stdin (неинтерак
 set /a "WN=%~1+1"
 ping -n %WN% 127.0.0.1 >nul
 goto :eof
+
+:ensure_root
+REM Root с повторными попытками. Сразу после ребута adbd (особенно по TCP)
+REM может быть ещё не готов повыситьcя - шлём root: повторно, а не один раз.
+set "ER_TRY=0"
+:er_loop
+"%ADB_EXE%" -s "%DEV%" shell id > "%TEMP%\led_id.txt" 2>nul
+findstr /C:"uid=0" "%TEMP%\led_id.txt" >nul 2>&1
+if not errorlevel 1 goto :er_ok
+set /a ER_TRY+=1
+if !ER_TRY! GTR 12 goto :er_fail
+%ADB% root >nul 2>&1
+call :wait 3
+if "%MODE%"=="wifi" goto :er_reconn_wifi
+"%ADB_EXE%" -s "%DEV%" wait-for-device
+goto :er_loop
+:er_reconn_wifi
+call :connect_retry "%DEV%" 3
+goto :er_loop
+:er_ok
+del "%TEMP%\led_id.txt" >nul 2>&1
+exit /b 0
+:er_fail
+del "%TEMP%\led_id.txt" >nul 2>&1
+exit /b 1
 
 :vendor_write_test
 REM Решающая проверка записи в /vendor (флаги mount могут обманывать)
@@ -363,7 +393,8 @@ set "PF=%~1"
 set "LBL=%~2"
 set "PS_STATE="
 set "PS_PID="
-"%ADB_EXE%" -s "%DEV%" shell "P=$(cat /data/local/tmp/scripts/%PF% 2>/dev/null); P=${P:-x}; case $P in *[!0-9]*) echo MISSING ;; *) if kill -0 $P 2>/dev/null; then echo ALIVE:$P; else echo DEAD:$P; fi ;; esac" > "%TEMP%\led_pid.txt" 2>nul
+REM Без case *[!0-9]*: символ ! съедается delayed expansion (правило README).
+"%ADB_EXE%" -s "%DEV%" shell "P=$(cat /data/local/tmp/scripts/%PF% 2>/dev/null); P=${P:-0}; if [ $P -eq 0 ] 2>/dev/null; then echo MISSING; elif kill -0 $P 2>/dev/null; then echo ALIVE:$P; else echo DEAD:$P; fi" > "%TEMP%\led_pid.txt" 2>nul
 for /f "usebackq tokens=1 delims=:" %%a in ("%TEMP%\led_pid.txt") do set "PS_STATE=%%a"
 for /f "usebackq tokens=2 delims=:" %%a in ("%TEMP%\led_pid.txt") do set "PS_PID=%%a"
 del "%TEMP%\led_pid.txt" >nul 2>&1
