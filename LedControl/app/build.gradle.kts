@@ -52,5 +52,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
     implementation("androidx.documentfile:documentfile:1.0.1")
-    implementation("org.conscrypt:conscrypt-android:2.5.2")
+    implementation("org.conscrypt:conscrypt-android:2.7.0")
+    implementation("com.github.Flyfish233:spake2-java:1.1.1")
 }
