@@ -1,6 +1,7 @@
 package com.alexquadzilla.ledcontrol.ui
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -102,15 +104,29 @@ fun SettingsScreen(vm: MainViewModel) {
 
 @Composable
 fun TerminalScreen(vm: MainViewModel) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     Column(Modifier.fillMaxSize().padding(12.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             OutlinedButton(onClick = { vm.termOpen() }, enabled = vm.isConnected) { Text("Открыть сессию") }
             OutlinedButton(onClick = { vm.termClose() }) { Text("Закрыть") }
+            OutlinedButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(vm.termOutput))
+                    Toast.makeText(context, "Сессия скопирована в буфер обмена", Toast.LENGTH_SHORT).show()
+                },
+                enabled = vm.termOutput.isNotBlank()
+            ) { Text("Копировать сессию") }
         }
         Spacer(Modifier.height(8.dp))
         Card(Modifier.weight(1f)) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
-                Text(vm.termOutput.ifBlank { "[сессия не открыта]"}, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                SelectionContainer {
+                    Text(vm.termOutput.ifBlank { "[сессия не открыта]"}, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
