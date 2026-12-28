@@ -67,12 +67,18 @@ class AdbClient(private val key: AdbKey) {
     var port: Int = 5555
         private set
 
+    /** Поиск актуального TLS-порта (mDNS), когда adbd сменил порт после перезапуска. */
+    var portResolver: (suspend () -> Pair<String, Int>?)? = null
+
     val isConnected: Boolean
         get() = socket?.let { it.isConnected && !it.isClosed } == true
 
     suspend fun connect(host: String, port: Int) = mutex.withLock {
         closeInternal()
         val s = Socket()
+        // socket присваивается ДО блокирующего connect: disconnect() должен
+        // прерывать попытку подключения (отмена), а не ждать таймаута
+        socket = s
         s.connect(InetSocketAddress(host, port), 6000)
         s.tcpNoDelay = true
         s.soTimeout = 15000
@@ -252,6 +258,18 @@ class AdbClient(private val key: AdbKey) {
                     return true
                 }
             } catch (_: Exception) {
+                // root: перезапускает adbd, TLS-порт мог смениться — ищем новый
+                try {
+                    val t = portResolver?.invoke()
+                    if (t != null) {
+                        connect(t.first, t.second)
+                        if (shell("id").contains("uid=0")) {
+                            log("root получен (новый порт ${t.second})")
+                            return true
+                        }
+                    }
+                } catch (_: Exception) {
+                }
             }
             delay(1500)
         }

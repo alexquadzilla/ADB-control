@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alexquadzilla.ledcontrol.ConnStatus
 import com.alexquadzilla.ledcontrol.MainViewModel
@@ -213,6 +215,7 @@ private fun ConnectionCard(vm: MainViewModel) {
                     onValueChange = { vm.hostInput = it },
                     label = { Text("IP-адрес экрана") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -220,8 +223,16 @@ private fun ConnectionCard(vm: MainViewModel) {
                     onValueChange = { vm.portInput = it },
                     label = { Text("Порт (любой, по умолчанию 5555)") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedButton(
+                    onClick = { vm.findTlsPort() },
+                    enabled = vm.connStatus != ConnStatus.CONNECTING && !vm.tlsSearchBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (vm.tlsSearchBusy) "Поиск порта..." else "Найти TLS-порт (Wireless Debugging)")
+                }
                 Button(
                     onClick = { vm.connect() },
                     enabled = vm.connStatus != ConnStatus.CONNECTING,
@@ -233,6 +244,14 @@ private fun ConnectionCard(vm: MainViewModel) {
                         Text("Подключение...")
                     } else {
                         Text("Подключиться")
+                    }
+                }
+                if (vm.connStatus == ConnStatus.CONNECTING) {
+                    OutlinedButton(
+                        onClick = { vm.cancelConnect() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Отменить подключение")
                     }
                 }
                 if (vm.connMessage.isNotBlank()) {
@@ -487,8 +506,31 @@ fun LogsScreen(vm: MainViewModel) {
 @Composable
 fun InstallScreen(vm: MainViewModel) {
     val listState = rememberLazyListState()
+    var showUninstallConfirm by remember { mutableStateOf(false) }
     LaunchedEffect(vm.installLog.size) {
         if (vm.installLog.isNotEmpty()) listState.animateScrollToItem(vm.installLog.size - 1)
+    }
+    if (showUninstallConfirm) {
+        AlertDialog(
+            onDismissRequest = { showUninstallConfirm = false },
+            title = { Text("Удалить скрипты с устройства?") },
+            text = {
+                Text(
+                    "Будут остановлены сервисы watchdog/cleaner, удалены 4 файла скриптов и папка " +
+                    "/data/local/tmp/scripts (логи, PID-файлы, маркеры), сброшены флаги. " +
+                    "Порт 5555 останется открытым, сессия разорвётся при перезапуске adbd — это нормально. " +
+                    "Перезагрузка устройства не требуется."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showUninstallConfirm = false; vm.uninstall() }) {
+                    Text("Удалить", color = Red)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUninstallConfirm = false }) { Text("Отмена") }
+            }
+        )
     }
 
     Column(Modifier.fillMaxSize().padding(12.dp)) {
@@ -507,10 +549,17 @@ fun InstallScreen(vm: MainViewModel) {
                 )
                 Button(
                     onClick = { vm.install() },
-                    enabled = vm.isConnected && !vm.installRunning,
+                    enabled = vm.isConnected && !vm.installRunning && !vm.uninstallRunning,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(if (vm.installRunning) "Установка..." else "Установить скрипты")
+                }
+                OutlinedButton(
+                    onClick = { showUninstallConfirm = true },
+                    enabled = vm.isConnected && !vm.installRunning && !vm.uninstallRunning,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (vm.uninstallRunning) "Удаление..." else "Удалить скрипты с устройства", color = Red)
                 }
                 if (!vm.isConnected) {
                     Text("Сначала подключитесь на вкладке «Статус».", style = MaterialTheme.typography.bodySmall, color = Orange)
@@ -523,8 +572,13 @@ fun InstallScreen(vm: MainViewModel) {
             false -> InfoCard("Проблема", "Установка не завершена — смотрите журнал ниже.", Red)
             null -> Unit
         }
+        when (vm.uninstallDone) {
+            true -> InfoCard("Удалено", "Скрипты удалены, порт 5555 открыт. Переподключитесь на вкладке Статус.", Green)
+            false -> InfoCard("Проблема", "Удаление не завершено — смотрите журнал ниже.", Red)
+            null -> Unit
+        }
         Spacer(Modifier.height(8.dp))
-        if (vm.installRunning) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (vm.installRunning || vm.uninstallRunning) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             items(vm.installLog) { line ->
                 Text(
@@ -534,7 +588,7 @@ fun InstallScreen(vm: MainViewModel) {
                     color = when {
                         line.startsWith("ОШИБКА") -> Red
                         line.startsWith("ВНИМАНИЕ") -> Orange
-                        line.startsWith("OK") || line.startsWith("УСТАНОВКА") -> Green
+                        line.startsWith("OK") || line.startsWith("УСТАНОВКА") || line.startsWith("УДАЛЕНИЕ") -> Green
                         else -> MaterialTheme.colorScheme.onSurface
                     },
                     modifier = Modifier.padding(vertical = 1.dp)

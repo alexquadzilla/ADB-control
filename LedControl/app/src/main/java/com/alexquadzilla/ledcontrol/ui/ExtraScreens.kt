@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -39,6 +40,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alexquadzilla.ledcontrol.MainViewModel
 
@@ -73,9 +75,9 @@ fun SettingsScreen(vm: MainViewModel) {
                     "Введите показанные порт и 6-значный код.",
                     style = MaterialTheme.typography.bodySmall
                 )
-                OutlinedTextField(vm.pairHost, { vm.pairHost = it }, label = { Text("IP экрана") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(vm.pairPort, { vm.pairPort = it }, label = { Text("Порт сопряжения") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(vm.pairCode, { vm.pairCode = it }, label = { Text("6-значный код") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(vm.pairHost, { vm.pairHost = it }, label = { Text("IP экрана") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(vm.pairPort, { vm.pairPort = it }, label = { Text("Порт сопряжения") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(vm.pairCode, { vm.pairCode = it }, label = { Text("6-значный код") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
                 Button(onClick = { vm.pair() }, enabled = !vm.pairBusy, modifier = Modifier.fillMaxWidth()) {
                     if (vm.pairBusy) CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
                     Text(if (vm.pairBusy) "Сопряжение..." else "Сопрячь")

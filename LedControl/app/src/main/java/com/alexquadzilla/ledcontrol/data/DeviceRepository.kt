@@ -2,6 +2,7 @@ package com.alexquadzilla.ledcontrol.data
 
 import android.content.res.AssetManager
 import com.alexquadzilla.ledcontrol.adb.AdbClient
+import com.alexquadzilla.ledcontrol.adb.AdbDiscovery
 import kotlinx.coroutines.delay
 import java.security.MessageDigest
 
@@ -38,7 +39,7 @@ data class CheckResult(
  * Вся логика работы с экраном: аналог check.bat, действий и install.bat,
  * исполняемых через ADB shell.
  */
-class DeviceRepository(private val client: AdbClient) {
+class DeviceRepository(private val client: AdbClient, private val discovery: AdbDiscovery? = null) {
 
     companion object {
         private const val SDIR = "/data/local/tmp/scripts"
@@ -211,27 +212,7 @@ class DeviceRepository(private val client: AdbClient) {
         }
 
         progress("Монтирование /vendor в режим записи...")
-        client.shell("mount -o rw,remount /vendor")
-        if (!vendorWriteTest()) {
-            progress("Прямой remount не дал записи (dm-verity). Пробую remount (overlayfs)...")
-            val (out, _) = client.shellRc("/system/bin/remount", 60000)
-            progress(out.trim().ifBlank { "[нет вывода remount]" })
-            if (out.contains("reboot", ignoreCase = true)) {
-                progress("Перезагрузка для применения overlayfs...")
-                reboot()
-                if (!waitReconnect(progress, 180)) return false
-                if (!waitBoot(progress, 180)) return false
-                if (!client.ensureRoot { progress(it) }) {
-                    progress("ОШИБКА: root после перезагрузки не получен")
-                    return false
-                }
-                client.shell("mount -o rw,remount /vendor")
-            }
-            if (!vendorWriteTest()) {
-                progress("ОШИБКА: /vendor недоступен для записи. Установка прервана.")
-                return false
-            }
-        }
+        if (!ensureVendorWritable(progress)) return false
         progress("OK: /vendor доступен для записи (проверено тестовой записью)")
 
         progress("Загрузка скриптов...")
@@ -272,6 +253,77 @@ class DeviceRepository(private val client: AdbClient) {
         return true
     }
 
+    // ================= УДАЛЕНИЕ =================
+
+    suspend fun uninstall(progress: (String) -> Unit): Boolean {
+        progress("УДАЛЕНИЕ: получение root...")
+        if (!client.ensureRoot { progress(it) }) {
+            progress("ОШИБКА: root не получен")
+            return false
+        }
+
+        progress("Остановка сервисов и сброс флагов...")
+        client.shell(
+            "setprop ctl.stop led_monitor; " +
+            "W=$(cat $SDIR/watchdog.pid 2>/dev/null); [ -n \"\$W\" ] && kill \$W 2>/dev/null; " +
+            "C=$(cat $SDIR/cache_cleaner.pid 2>/dev/null); [ -n \"\$C\" ] && kill \$C 2>/dev/null; " +
+            "setprop persist.led.debug 0; echo STOPPED"
+        )
+        progress("OK: сервисы остановлены")
+
+        progress("Монтирование /vendor в режим записи...")
+        if (!ensureVendorWritable(progress)) return false
+
+        progress("Удаление файлов...")
+        for (f in SCRIPT_FILES) {
+            val (out, _) = client.shellRc("rm -f ${f.remote}; [ -f ${f.remote} ] && echo FAIL || echo REMOVED")
+            if (out.contains("FAIL")) {
+                progress("ОШИБКА: не удалось удалить ${f.remote}")
+                return false
+            }
+            progress("  ${f.asset}: удалён")
+        }
+        client.shell("rm -rf $SDIR")
+        progress("  папка scripts удалена (логи, PID-файлы, маркеры)")
+
+        progress("Открытие порта 5555 и перезапуск adbd...")
+        try {
+            client.shell(
+                "setprop persist.adb.tcp.port 5555; " +
+                "setprop service.adb.tcp.port 5555; " +
+                "setprop ctl.restart adbd", 5000
+            )
+        } catch (_: Exception) {
+            // сессия рвётся при перезапуске adbd — ожидаемо
+        }
+        progress("УДАЛЕНИЕ ЗАВЕРШЕНО: скрипты удалены, порт 5555 открыт. Переподключитесь на вкладке Статус.")
+        return true
+    }
+
+    private suspend fun ensureVendorWritable(progress: (String) -> Unit): Boolean {
+        client.shell("mount -o rw,remount /vendor")
+        if (vendorWriteTest()) return true
+        progress("Прямой remount не дал записи (dm-verity). Пробую remount (overlayfs)...")
+        val (out, _) = client.shellRc("/system/bin/remount", 60000)
+        progress(out.trim().ifBlank { "[нет вывода remount]" })
+        if (out.contains("reboot", ignoreCase = true)) {
+            progress("Перезагрузка для применения overlayfs...")
+            reboot()
+            if (!waitReconnect(progress, 180)) return false
+            if (!waitBoot(progress, 180)) return false
+            if (!client.ensureRoot { progress(it) }) {
+                progress("ОШИБКА: root после перезагрузки не получен")
+                return false
+            }
+            client.shell("mount -o rw,remount /vendor")
+        }
+        if (!vendorWriteTest()) {
+            progress("ОШИБКА: /vendor недоступен для записи. Операция прервана.")
+            return false
+        }
+        return true
+    }
+
     private suspend fun vendorWriteTest(): Boolean {
         val (out, rc) = client.shellRc("touch $VDIR/.wtest && rm $VDIR/.wtest && echo WRITE_OK")
         return rc == 0 && out.contains("WRITE_OK")
@@ -288,6 +340,27 @@ class DeviceRepository(private val client: AdbClient) {
                 progress("Устройство снова на связи (${waited}с)")
                 return true
             } catch (_: Exception) {
+            }
+            // TLS-порт Wireless Debugging меняется после ребута/перезапуска adbd —
+            // ищем актуальный через mDNS, иначе реконнект идёт на мёртвый порт
+            if (discovery != null && client.port != 5555) {
+                try {
+                    val t = discovery.discover(3000).firstOrNull { it.host == client.host }
+                    if (t != null && t.port != client.port) {
+                        client.connect(t.host, t.port)
+                        progress("Устройство снова на связи, новый TLS-порт ${t.port} (${waited}с)")
+                        return true
+                    }
+                } catch (_: Exception) {
+                }
+                // Wireless Debugging может не переживать ребут на ТВ; классический
+                // 5555 открыт первые ~150 с после загрузки (пока сторож не закрыл)
+                try {
+                    client.connect(client.host, 5555)
+                    progress("Устройство снова на связи через классический порт 5555 (${waited}с)")
+                    return true
+                } catch (_: Exception) {
+                }
             }
         }
         progress("ОШИБКА: устройство не появилось за $maxSec сек")

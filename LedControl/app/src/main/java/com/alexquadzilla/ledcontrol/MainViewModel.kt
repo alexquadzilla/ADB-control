@@ -2,16 +2,26 @@ package com.alexquadzilla.ledcontrol
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alexquadzilla.ledcontrol.adb.AdbClient
+import com.alexquadzilla.ledcontrol.adb.AdbDiscovery
 import com.alexquadzilla.ledcontrol.adb.AdbKey
+import com.alexquadzilla.ledcontrol.data.AppUpdater
 import com.alexquadzilla.ledcontrol.data.CheckResult
 import com.alexquadzilla.ledcontrol.data.DeviceRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -25,7 +35,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var key = AdbKey.loadOrCreate(app.filesDir)
     private var client = AdbClient(key)
-    private var repo = DeviceRepository(client)
+    private val discovery = AdbDiscovery(app)
+    private var repo = DeviceRepository(client, discovery)
+
+    init {
+        client.portResolver = {
+            discovery.discover(3000).firstOrNull { it.host == client.host }?.let { it.host to it.port }
+        }
+    }
     private val prefs = app.getSharedPreferences("ledcontrol", Context.MODE_PRIVATE)
 
     var hostInput by mutableStateOf(prefs.getString("host", "") ?: "")
@@ -49,7 +66,76 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var installLog by mutableStateOf<List<String>>(emptyList())
     var installDone by mutableStateOf<Boolean?>(null)
 
+    var uninstallRunning by mutableStateOf(false)
+    var uninstallDone by mutableStateOf<Boolean?>(null)
+
     val isConnected get() = connStatus == ConnStatus.CONNECTED
+
+    // === Обновление приложения с GitHub Releases (проверка при каждом запуске) ===
+    var appUpdate by mutableStateOf<AppUpdater.Release?>(null)
+    var apkDownloading by mutableStateOf(false)
+    var apkProgress by mutableStateOf(0)
+    var apkError by mutableStateOf<String?>(null)
+
+    init {
+        checkAppUpdate()
+    }
+
+    fun checkAppUpdate() {
+        viewModelScope.launch {
+            try {
+                val rel = withContext(Dispatchers.IO) { AppUpdater.latest() } ?: return@launch
+                val app = getApplication<Application>()
+                val current = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: ""
+                if (AppUpdater.isNewer(rel.version, current)) appUpdate = rel
+            } catch (_: Exception) {
+                // GitHub недоступен/офлайн — проверка молча пропускается
+            }
+        }
+    }
+
+    fun downloadAndInstall(context: Context) {
+        val rel = appUpdate ?: return
+        if (apkDownloading) return
+        viewModelScope.launch {
+            apkDownloading = true
+            apkError = null
+            apkProgress = 0
+            try {
+                val dir = File(context.getExternalFilesDir(null), "update").apply { mkdirs() }
+                val apk = File(dir, rel.apkName)
+                withContext(Dispatchers.IO) {
+                    AppUpdater.download(rel, apk) { p -> apkProgress = p }
+                }
+                installApk(context, apk)
+            } catch (e: Exception) {
+                apkError = "Ошибка загрузки: ${e.message}"
+            } finally {
+                apkDownloading = false
+            }
+        }
+    }
+
+    private fun installApk(context: Context, apk: File) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            apkError = "Разрешите установку приложений из LED Control и нажмите «Скачать и установить» снова"
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        appUpdate = null
+    }
+
+    private var connectJob: Job? = null
 
     fun connect() {
         val host = hostInput.trim()
@@ -59,7 +145,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             connMessage = "Укажите корректные IP и порт (1-65535)"
             return
         }
-        viewModelScope.launch {
+        connectJob = viewModelScope.launch {
             connStatus = ConnStatus.CONNECTING
             connMessage = "Подключение к $host:$port..."
             try {
@@ -68,15 +154,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 connectedTarget = "$host:$port"
                 connMessage = "Получение root..."
                 val root = withContext(Dispatchers.IO) { client.ensureRoot() }
+                connectedTarget = "${client.host}:${client.port}"
                 connStatus = ConnStatus.CONNECTED
                 connMessage = if (root) "Подключено, root есть" else "Подключено, но root НЕ получен"
                 refreshCheck()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                // отмена пользователем: статус уже выставлен в cancelConnect
+                if (!isActive) return@launch
                 connStatus = ConnStatus.ERROR
                 connMessage = "Ошибка: ${e.message ?: e.javaClass.simpleName}. " +
                     "Если на экране запрос авторизации — нажмите «Разрешить» и повторите."
             }
         }
+    }
+
+    var tlsSearchBusy by mutableStateOf(false)
+    fun findTlsPort() {
+        if (tlsSearchBusy || connStatus == ConnStatus.CONNECTING) return
+        viewModelScope.launch {
+            tlsSearchBusy = true
+            try {
+                val targets = withContext(Dispatchers.IO) { discovery.discover(6000) }
+                val t = targets.firstOrNull { it.host == hostInput.trim() } ?: targets.firstOrNull()
+                if (t != null) {
+                    hostInput = t.host
+                    portInput = t.port.toString()
+                    if (connStatus == ConnStatus.ERROR) connStatus = ConnStatus.DISCONNECTED
+                    connMessage = "Найден TLS-порт ${t.port} (${t.name}). Нажмите «Подключиться»."
+                } else {
+                    connMessage = "mDNS: устройства с Wireless Debugging не найдены. " +
+                        "Проверьте, что беспроводная отладка включена, или введите порт с экрана."
+                }
+            } finally {
+                tlsSearchBusy = false
+            }
+        }
+    }
+
+    fun cancelConnect() {
+        if (connStatus != ConnStatus.CONNECTING) return
+        connectJob?.cancel()
+        connectJob = null
+        // блокирующий socket-read не прерывается отменой корутины — закрываем сокет
+        client.disconnect()
+        connStatus = ConnStatus.DISCONNECTED
+        connMessage = "Подключение отменено"
+        connectedTarget = ""
     }
 
     fun disconnect() {
@@ -223,8 +348,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         pairHost.trim(), port, pairCode.trim(), key, key.userKeyString
                     )
                 }
-                pairResult = if (ok) "Сопряжение выполнено. Подключитесь к TLS-порту Wireless Debugging на вкладке Статус."
-                else "Сопряжение не удалось"
+                if (ok) {
+                    // после pairing adbd перезапускает TLS-слушатель и меняет порт —
+                    // находим актуальный через mDNS, чтобы первый connect не шёл на устаревший
+                    pairResult = "Сопряжение выполнено. Поиск актуального TLS-порта..."
+                    delay(1500)
+                    var targets = withContext(Dispatchers.IO) { discovery.discover(6000) }
+                    if (targets.isEmpty()) {
+                        delay(1000)
+                        targets = withContext(Dispatchers.IO) { discovery.discover(6000) }
+                    }
+                    val t = targets.firstOrNull { it.host == pairHost.trim() } ?: targets.firstOrNull()
+                    if (t != null) {
+                        hostInput = t.host
+                        portInput = t.port.toString()
+                        pairResult = "Сопряжение выполнено. TLS-порт найден: ${t.port}. " +
+                            "Поля на вкладке Статус обновлены — нажмите «Подключиться»."
+                    } else {
+                        pairResult = "Сопряжение выполнено, но TLS-порт по mDNS не найден. " +
+                            "Введите порт с экрана (Настройки разработчика → Беспроводная отладка) вручную."
+                    }
+                } else {
+                    pairResult = "Сопряжение не удалось"
+                }
             } catch (e: Exception) {
                 pairResult = "Ошибка сопряжения: ${e.message}"
             } finally {
@@ -400,10 +546,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun install() {
-        if (!isConnected || installRunning) return
+        if (!isConnected || installRunning || uninstallRunning) return
         viewModelScope.launch {
             installRunning = true
             installDone = null
+            uninstallDone = null
             installLog = emptyList()
             val ok = try {
                 withContext(Dispatchers.IO) {
@@ -418,6 +565,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             installDone = ok
             installRunning = false
             if (ok) refreshCheck()
+        }
+    }
+
+    fun uninstall() {
+        if (!isConnected || installRunning || uninstallRunning) return
+        viewModelScope.launch {
+            uninstallRunning = true
+            uninstallDone = null
+            installDone = null
+            installLog = emptyList()
+            val ok = try {
+                withContext(Dispatchers.IO) {
+                    repo.uninstall { line -> installLog = installLog + line }
+                }
+            } catch (e: Exception) {
+                installLog = installLog + "ОШИБКА: ${e.message}"
+                false
+            }
+            uninstallDone = ok
+            uninstallRunning = false
+            if (ok) {
+                // adbd перезапущен — сессия разорвана, это штатно
+                client.disconnect()
+                connStatus = ConnStatus.DISCONNECTED
+                connMessage = "Скрипты удалены, порт 5555 открыт. Подключитесь заново."
+                connectedTarget = ""
+                check = null
+            }
         }
     }
 }
