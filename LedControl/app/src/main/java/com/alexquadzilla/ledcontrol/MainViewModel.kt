@@ -121,7 +121,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             apkError = "Разрешите установку приложений из LED Control и нажмите «Скачать и установить» снова"
             context.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    // MULTIPLE_TASK: экран настроек не должен попадать в back-стек приложения
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             )
             return
         }
@@ -181,6 +182,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (t != null) {
                     hostInput = t.host
                     portInput = t.port.toString()
+                    prefs.edit().putString("host", t.host).putString("port", t.port.toString()).apply()
                     if (connStatus == ConnStatus.ERROR) connStatus = ConnStatus.DISCONNECTED
                     connMessage = "Найден TLS-порт ${t.port} (${t.name}). Нажмите «Подключиться»."
                 } else {
@@ -362,6 +364,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (t != null) {
                         hostInput = t.host
                         portInput = t.port.toString()
+                        prefs.edit().putString("host", t.host).putString("port", t.port.toString()).apply()
                         pairResult = "Сопряжение выполнено. TLS-порт найден: ${t.port}. " +
                             "Поля на вкладке Статус обновлены — нажмите «Подключиться»."
                     } else {
